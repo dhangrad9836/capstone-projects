@@ -1,0 +1,1047 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSA Capstone 3 — Tempo: an exam scheduling walkthrough</title>
+<meta name="description" content="A data structures and algorithms capstone: prove the greedy interval-scheduling rule, derive the weighted version with dynamic programming and binary search, and allocate rooms with a heap.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="dsa-scheduling">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span><a href="dsa.html">Data Structures</a><span>/</span>Tempo
+    </div>
+
+    <nav class="series" aria-label="Data structures and algorithms series">
+      <span class="series-label">DSA series</span>
+      <a href="dsa.html">CampusNav · graphs</a>
+      <a href="dsa-cache.html">Cachewright · caches</a>
+      <a href="dsa-scheduling.html" aria-current="page">Tempo · scheduling</a>
+      <a href="dsa-ranges.html">Gridwatch · range queries</a>
+    </nav>
+
+    <p class="tag advanced">8 steps · Advanced</p>
+    <h1>Tempo: an exam scheduling engine</h1>
+    <p class="lede">
+      Exam sessions have start times, end times, and a number of students. You will schedule the maximum number of
+      sessions in one room with a greedy rule and <em>prove</em> it, then discover that the same rule is wrong once
+      sessions carry value and rebuild it as dynamic programming with binary search. Finally you will allocate rooms
+      with a min-heap, and reconcile the two answers that disagree.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Scheduler library + room plan + proofs</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+ standard library only</span></li>
+      <li><span class="label">Time</span><span class="value">18–24 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">Sorting, recursion, memoisation, heaps, proof by exchange</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">The three questions</h2>
+    <div class="tree" aria-label="The three scheduling problems">
+Q1  Max sessions in one room, all sessions equal value
+    → sort by end time, greedy sweep          O(n log n)
+
+Q2  Max total value in one room, sessions have different student counts
+    → weighted interval scheduling + DP      O(n log n)
+
+Q3  How many rooms do I need, and which session goes where?
+    → sort by start, min-heap of free times   O(n log n)
+
+The trap this project is built around: the greedy rule that is provably
+correct for Q1 gives a suboptimal answer for Q2. You will construct the
+counterexample yourself, so you know exactly why the algorithm changed.
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Model sessions as half-open intervals</h2>
+      </div>
+
+      <p>
+        The single most common bug in scheduling code is the boundary. A session that ends at 10:00 and one that
+        starts at 10:00 <em>do not collide</em> — a room can host both. Encode time as minutes from midnight and use
+        half-open intervals <code>[start, end)</code>, then the overlap test is one comparison and the boundary is
+        impossible to get wrong.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>mkdir tempo &amp;&amp; cd tempo
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install pytest
+mkdir -p tempo tests data
+
+cat &gt; data/sessions.csv &lt;&lt;'CSV'
+id,title,start,end,students
+S01,Algorithms,480,600,42
+S02,Databases,600,690,30
+S03,Operating Systems,570,660,38
+S04,Networks,690,780,25
+S05,Compilers,660,750,12
+S06,Graphics,780,870,18
+S07,Security,750,840,20
+S08,AI Foundations,840,930,34
+CSV
+echo "fixture written: 8 sessions, times in minutes from midnight"</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/intervals.py</span>
+        <pre><code>"""Session records and interval predicates. Half-open intervals: [start, end)."""
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True, order=True)
+class Session:
+    """One exam session. `order=True` sorts by start, then end, then the rest."""
+
+    start: int
+    end: int
+    id: str
+    title: str = ""
+    students: int = 0
+
+    def __post_init__(self) -&gt; None:
+        if self.end &lt;= self.start:
+            raise ValueError(f"{self.id}: end must be after start ({self.start}-{self.end})")
+        if self.students &lt; 0:
+            raise ValueError(f"{self.id}: students cannot be negative")
+
+    def overlaps(self, other: "Session") -&gt; bool:
+        """True when the two intervals share at least one minute.
+
+        Half-open intervals: `end == other.start` is NOT an overlap, which is what
+        lets a room host back-to-back exams.
+        """
+        return self.start &lt; other.end and other.start &lt; self.end
+
+    def label(self) -&gt; str:
+        return f"{self.id} {self.title} [{clock(self.start)}-{clock(self.end)}]"
+
+
+def clock(minutes: int) -&gt; str:
+    """480 -&gt; '08:00'. Keeps printed output readable during demos."""
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def load_sessions(path: str | Path) -&gt; list[Session]:
+    sessions: list[Session] = []
+    seen: set[str] = set()
+
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        for line_no, row in enumerate(csv.DictReader(handle), start=2):
+            session_id = row["id"].strip()
+            if session_id in seen:
+                raise ValueError(f"line {line_no}: duplicate id {session_id}")
+            seen.add(session_id)
+            sessions.append(Session(
+                start=int(row["start"]),
+                end=int(row["end"]),
+                id=session_id,
+                title=row["title"].strip(),
+                students=int(row["students"]),
+            ))
+
+    return sorted(sessions, key=lambda s: (s.start, s.end))</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_intervals.py</span>
+        <pre><code>import pytest
+
+from tempo.intervals import Session, load_sessions
+
+
+def test_back_to_back_sessions_do_not_overlap():
+    a = Session(480, 600, "A")
+    b = Session(600, 690, "B")
+    assert not a.overlaps(b)
+    assert not b.overlaps(a)
+
+
+def test_shared_minute_is_an_overlap():
+    a = Session(480, 600, "A")
+    b = Session(599, 690, "B")
+    assert a.overlaps(b)
+
+
+def test_contained_interval_overlaps():
+    outer = Session(480, 720, "O")
+    inner = Session(600, 660, "I")
+    assert outer.overlaps(inner) and inner.overlaps(outer)
+
+
+def test_invalid_interval_is_rejected():
+    with pytest.raises(ValueError):
+        Session(600, 600, "Z")
+
+
+def test_fixture_loads_sorted_by_start():
+    sessions = load_sessions("data/sessions.csv")
+    assert len(sessions) == 8
+    assert [s.start for s in sessions] == sorted(s.start for s in sessions)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The fixture loads 8 sessions and the back-to-back test passes. If your
+          <code>overlaps</code> uses <code>&lt;=</code>, that test fails — which is the assertion's entire purpose.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Greedy by earliest finish, and the exchange argument</h2>
+      </div>
+
+      <p>
+        For "the most sessions in one room", the optimal rule is: sort by end time and take a session whenever it
+        does not collide with the last one taken. The code is six lines. The <em>proof</em> is the deliverable, and
+        it is three sentences long — write them down.
+      </p>
+
+      <div class="note">
+        <p><strong>Exchange argument.</strong> Let <code>g</code> be the first session chosen by the greedy rule (the
+          one ending earliest) and let <code>O</code> be any optimal schedule. If <code>O</code> does not contain
+          <code>g</code>, replace the first session of <code>O</code> with <code>g</code>. Because <code>g</code>
+          ends no later than that session, the replacement cannot collide with anything later in <code>O</code>, so
+          the result is still a valid schedule of the same size. Repeating this makes greedy's choices optimal one
+          at a time, so greedy is optimal.</p>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/greedy.py</span>
+        <pre><code>"""Maximum number of non-overlapping sessions in a single room."""
+
+from .intervals import Session
+
+
+def max_sessions(sessions: list[Session]) -&gt; list[Session]:
+    """Earliest-finish-first greedy. Returns the chosen sessions, ordered by start.
+
+    O(n log n) for the sort, O(n) for the sweep. The tie-break on start matters
+    only for determinism, not for optimality.
+    """
+    if not sessions:
+        return []
+
+    ordered = sorted(sessions, key=lambda s: (s.end, s.start, s.id))
+    chosen = [ordered[0]]
+
+    for session in ordered[1:]:
+        if session.start &gt;= chosen[-1].end:      # half-open: touching is allowed
+            chosen.append(session)
+
+    return sorted(chosen, key=lambda s: s.start)
+
+
+def count_overlap_peak(sessions: list[Session]) -&gt; int:
+    """Largest number of sessions running at the same minute.
+
+    Uses events instead of intervals: +1 at a start, -1 at an end, sorted with ends
+    BEFORE starts at the same minute, so back-to-back sessions do not inflate the
+    count. O(n log n), and it is the lower bound on the number of rooms.
+    """
+    events: list[tuple[int, int]] = []
+    for session in sessions:
+        events.append((session.start, 1))
+        events.append((session.end, -1))
+
+    events.sort(key=lambda event: (event[0], event[1]))   # -1 sorts before +1
+    current = peak = 0
+    for _, delta in events:
+        current += delta
+        peak = max(peak, current)
+    return peak</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_greedy.py</span>
+        <pre><code>from tempo.greedy import count_overlap_peak, max_sessions
+from tempo.intervals import Session
+
+
+def test_picks_the_earliest_finishing_chain():
+    sessions = [
+        Session(480, 720, "long"),
+        Session(480, 540, "short"),
+        Session(540, 600, "next"),
+        Session(600, 660, "last"),
+    ]
+    chosen = max_sessions(sessions)
+    assert [s.id for s in chosen] == ["short", "next", "last"]
+
+
+def test_equal_sessions_are_kept():
+    sessions = [Session(480, 540, "a"), Session(480, 540, "b")]
+    assert len(max_sessions(sessions)) == 1        # identical intervals collide
+
+
+def test_empty_input():
+    assert max_sessions([]) == []
+
+
+def test_single_session():
+    assert len(max_sessions([Session(480, 600, "only")])) == 1
+
+
+def test_peak_overlap_of_fixture():
+    from tempo.intervals import load_sessions
+    sessions = load_sessions("data/sessions.csv")
+    # S03 (09:30-11:00) overlaps S02 (10:00-11:30) and nothing else at once.
+    assert count_overlap_peak(sessions) == 2
+
+
+def test_peak_ignores_back_to_back_boundary():
+    sessions = [Session(480, 540, "a"), Session(540, 600, "b")]
+    assert count_overlap_peak(sessions) == 1</code></pre>
+      </div>
+
+      <p>
+        <code>count_overlap_peak</code> is worth having separately: it is the minimum number of rooms you could ever
+        need, so it becomes the lower bound you check your room allocator against in step 6. Two different
+        algorithms agreeing on a number is a much stronger test than either one asserting a constant.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>max_sessions(load_sessions(...))</code> returns 4 sessions from the
+        fixture, and <code>count_overlap_peak</code> returns 2. If the peak is 1, your end events are sorted after
+        start events and back-to-back sessions are counted as overlapping.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Binary search for the predecessor function</h2>
+      </div>
+
+      <p>
+        The DP in step 4 needs, for every session <code>j</code>, the latest session that finishes before
+        <code>j</code> starts. Computing that by scanning backwards is O(n) each time and O(n²) overall. Because the
+        list is sorted by end time, it is a binary search: <code>bisect_right</code> finds the count of sessions that
+        end at or before <code>start[j]</code>, which is exactly the DP index.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/predecessors.py</span>
+        <pre><code>"""p(j): number of sessions that finish before session j starts."""
+
+from bisect import bisect_right
+
+from .intervals import Session
+
+
+def predecessor_table(sorted_by_end: list[Session]) -&gt; list[int]:
+    """For each index j (0-based), return p(j) as a COUNT, usable directly as a DP index.
+
+    `ends` is non-decreasing, so bisect_right(ends, start[j], 0, j) is the number of
+    earlier sessions whose end &lt;= start[j]. The bound `hi=j` guarantees p(j) &lt; j, so a
+    session can never be counted as compatible with itself.
+
+    p is NOT necessarily monotone in j: sorting by end time does not sort start times,
+    so a later-ending session may start earlier and have a smaller p. The DP does not
+    rely on monotonicity, only on p(j) &lt; j.
+    """
+    ends = [session.end for session in sorted_by_end]
+    table: list[int] = []
+    for j, session in enumerate(sorted_by_end):
+        table.append(bisect_right(ends, session.start, 0, j))
+    return table
+
+
+def build_schedule(sorted_by_end: list[Session], table: list[int],
+                   chosen_flags: list[bool]) -&gt; list[Session]:
+    """Walk the DP decisions backwards to recover the chosen sessions."""
+    chosen: list[Session] = []
+    j = len(sorted_by_end)
+    while j &gt; 0:
+        if chosen_flags[j]:
+            session = sorted_by_end[j - 1]
+            chosen.append(session)
+            j = table[j - 1]              # jump to the last compatible session
+        else:
+            j -= 1
+    chosen.reverse()
+    return chosen</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_predecessors.py</span>
+        <pre><code>from tempo.intervals import Session
+from tempo.predecessors import predecessor_table
+
+
+def test_predecessor_counts_compatible_sessions():
+    sessions = [
+        Session(480, 540, "a"),      # 08:00-09:00
+        Session(540, 600, "b"),      # 09:00-10:00
+        Session(600, 660, "c"),      # 10:00-11:00
+    ]
+    table = predecessor_table(sessions)
+    assert table == [0, 1, 2]        # each starts exactly when the previous ends
+
+
+def test_predecessor_ignores_overlapping_sessions():
+    sessions = [
+        Session(480, 600, "a"),
+        Session(570, 660, "b"),      # starts before "a" ends
+    ]
+    assert predecessor_table(sessions) == [0, 0]
+
+
+def test_predecessor_skips_several():
+    sessions = [
+        Session(480, 510, "a"),
+        Session(520, 550, "b"),
+        Session(560, 700, "c"),      # starts after both
+    ]
+    assert predecessor_table(sessions) == [0, 1, 2]
+
+
+def test_predecessor_never_points_at_the_session_itself():
+    from tempo.intervals import load_sessions
+    sessions = sorted(load_sessions("data/sessions.csv"), key=lambda s: s.end)
+    table = predecessor_table(sessions)
+    assert all(0 &lt;= p &lt;= i for i, p in enumerate(table))
+
+
+def test_predecessor_is_not_assumed_monotone():
+    # Sorted by end time, but the third session starts earliest, so p drops back to 0.
+    sessions = [Session(0, 10, "a"), Session(19, 20, "b"), Session(5, 30, "c")]
+    assert predecessor_table(sessions) == [0, 1, 0]</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>p(j) &lt;= j</code> for every <code>j</code>, and never equal to
+          <code>j</code>. If it is, you passed the wrong <code>hi</code> bound and a session is being counted as
+          compatible with itself. Do not expect the table to be sorted — it is not, and the DP does not need it to
+          be.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Weighted interval scheduling: the DP that greedy cannot solve</h2>
+      </div>
+
+      <p>
+        Now sessions carry value: a session with 42 students is worth more than one with 12. The greedy rule from
+        step 2 maximises <em>count</em> and is no longer optimal, because taking an early-finishing low-value session
+        can block a high-value one.
+      </p>
+
+      <div class="note warn">
+        <p><strong>The counterexample, built by hand.</strong> Three sessions: <code>A [0,2) 2</code>,
+          <code>B [2,4) 2</code>, <code>C [1,3) 5</code>. Greedy by earliest finish takes A then B, total value 4.
+          The optimum is C alone, value 5. Same data, same comparator, different question — and greedy is now wrong.
+          Put this example in your report; it is the single most convincing paragraph in a scheduling capstone.</p>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/dp.py</span>
+        <pre><code>"""Weighted interval scheduling: maximum total value in one room.
+
+Recurrence, over sessions sorted by end time and indexed 1..n:
+
+    best[j] = max( best[j-1],                      # skip session j
+                   value[j] + best[p(j)] )         # take session j
+
+best[p(j)] is the best schedule among sessions that finish before j starts, so
+"take j" is always compatible with it. p(j) comes from the binary search in step 3,
+which is what keeps the whole thing O(n log n) instead of O(n²).
+"""
+
+from .intervals import Session
+from .predecessors import build_schedule, predecessor_table
+
+
+def best_schedule(sessions: list[Session]) -> tuple[int, list[Session]]:
+    """Return (total students scheduled, chosen sessions).
+
+    Iterative on purpose: Python's default recursion limit is 1000, and a capstone
+    dataset can exceed it. The memo table is explicit, so the memory is O(n) too.
+    """
+    if not sessions:
+        return 0, []
+
+    ordered = sorted(sessions, key=lambda s: (s.end, s.start))
+    p = predecessor_table(ordered)
+    n = len(ordered)
+
+    best = [0] * (n + 1)             # best value using the first j sessions
+    take = [False] * (n + 1)         # did we take session j?
+
+    for j in range(1, n + 1):
+        session = ordered[j - 1]
+        with_j = session.students + best[p[j - 1]]
+        without_j = best[j - 1]
+        if with_j &gt; without_j:
+            best[j] = with_j
+            take[j] = True
+        else:
+            best[j] = without_j
+
+    return best[n], build_schedule(ordered, p, take)
+
+
+def best_value_top_down(sessions: list[Session]) -&gt; int:
+    """Same recurrence, memoised. Kept in the project to contrast the two styles."""
+    from functools import lru_cache
+
+    ordered = sorted(sessions, key=lambda s: (s.end, s.start))
+    p = predecessor_table(ordered)
+
+    @lru_cache(maxsize=None)
+    def solve(j: int) -&gt; int:
+        if j == 0:
+            return 0
+        session = ordered[j - 1]
+        return max(solve(j - 1), session.students + solve(p[j - 1]))
+
+    return solve(len(ordered))</code></pre>
+      </div>
+
+      <p>
+        Note what the recurrence <em>does not</em> need: any tracking of which room or which previously chosen
+        session. Each subproblem is "the best value among the first j sessions", and compatibility is folded into
+        <code>p(j)</code>. That is the whole reason the DP is linear-ish instead of exponential.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> On the three-session counterexample above, <code>best_schedule</code> returns
+          value 5 with session C, while <code>max_sessions</code> returns A and B. Both are "correct" for their own
+          question — and being able to say that sentence is the point of the project.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — Test the DP against brute force, not against a number</h2>
+      </div>
+
+      <p>
+        Hand-picked cases test what you already thought of. For a DP, the strong test is exhaustive comparison with
+        a brute-force search over every subset — feasible for a dozen sessions, and it will find off-by-one errors in
+        <code>p(j)</code> that no crafted example does.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_dp.py</span>
+        <pre><code>import itertools
+import random
+
+import pytest
+
+from tempo.brute import brute_force
+from tempo.dp import best_schedule, best_value_top_down
+from tempo.intervals import Session
+
+
+def brute_force(sessions: list[Session]) -&gt; int:
+    """Maximum value over all subsets of pairwise non-overlapping sessions."""
+    best = 0
+    for size in range(len(sessions) + 1):
+        for subset in itertools.combinations(sessions, size):
+            if all(not a.overlaps(b)
+                   for a, b in itertools.combinations(subset, 2)):
+                best = max(best, sum(s.students for s in subset))
+    return best
+
+
+# The same function also lives in tempo/brute.py so bench.py can import it without
+# reaching into the test package. Tests import it from there.
+
+
+def random_sessions(count: int, seed: int) -&gt; list[Session]:
+    rng = random.Random(seed)
+    sessions = []
+    for i in range(count):
+        start = rng.randrange(0, 60, 5)
+        end = start + rng.choice([10, 15, 20, 30])
+        sessions.append(Session(start, end, f"S{i}", students=rng.randint(1, 20)))
+    return sessions
+
+
+def test_counterexample_greedy_is_suboptimal():
+    sessions = [Session(0, 2, "A", students=2),
+                Session(2, 4, "B", students=2),
+                Session(1, 3, "C", students=5)]
+    value, chosen = best_schedule(sessions)
+    assert value == 5
+    assert [s.id for s in chosen] == ["C"]
+
+
+def test_dp_matches_brute_force_on_random_instances():
+    for seed in range(40):
+        sessions = random_sessions(9, seed)
+        value, chosen = best_schedule(sessions)
+        assert value == brute_force(sessions), f"seed {seed}: {sessions}"
+        assert all(not a.overlaps(b)
+                   for a, b in itertools.combinations(chosen, 2))
+        assert sum(s.students for s in chosen) == value
+
+
+def test_top_down_and_bottom_up_agree():
+    for seed in range(20):
+        sessions = random_sessions(12, seed)
+        assert best_schedule(sessions)[0] == best_value_top_down(sessions)
+
+
+def test_equal_value_tie_prefers_a_valid_schedule():
+    sessions = [Session(0, 10, "A", students=5), Session(10, 20, "B", students=5)]
+    value, chosen = best_schedule(sessions)
+    assert value == 10 and len(chosen) == 2
+
+
+def test_empty_input_returns_zero():
+    assert best_schedule([]) == (0, [])
+
+
+def test_single_session_is_chosen():
+    session = Session(10, 20, "only", students=7)
+    assert best_schedule([session]) == (7, [session])</code></pre>
+      </div>
+
+      <p>
+        Forty random instances of nine sessions each is 40 × 512 subset checks — cheap, and it covers orderings you
+        would never construct by hand. When it fails, the seed is printed, so the failing case is reproducible.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All tests pass. Then change <code>bisect_right</code> to
+          <code>bisect_left</code> in the predecessor table and confirm the differential test fails within the first
+          few seeds — that is the boundary bug the test exists to catch.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Allocate rooms with a min-heap of free times</h2>
+      </div>
+
+      <p>
+        Now let every session run at once. Rooms are interchangeable, so the question is "how many are needed, and
+        which session goes where". Sweep sessions in start order, and keep a heap of rooms keyed by the minute each
+        one becomes free. If the earliest free room is free by now, reuse it; otherwise open a new one.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/rooms.py</span>
+        <pre><code>"""Room allocation: minimum rooms, and the assignment that achieves it."""
+
+import heapq
+from dataclasses import dataclass
+
+from .intervals import Session
+
+
+@dataclass(frozen=True)
+class RoomPlan:
+    rooms_used: int
+    assignments: dict[str, int]          # session id -&gt; room number
+    peak_overlap: int                    # lower bound from step 2
+
+    @property
+    def is_minimal(self) -&gt; bool:
+        """A greedy heap assignment is optimal iff it hits the overlap bound."""
+        return self.rooms_used == self.peak_overlap
+
+
+def allocate_rooms(sessions: list[Session], peak_overlap: int) -&gt; RoomPlan:
+    """Assign each session a room, reusing the earliest-freed room when possible.
+
+    O(n log n): one heap push and at most one pop per session. The key insight is
+    that only the *earliest* free time matters, which is exactly what a min-heap
+    gives you — keeping the whole schedule in a table would make this O(n²).
+    """
+    if not sessions:
+        return RoomPlan(0, {}, peak_overlap)
+
+    ordered = sorted(sessions, key=lambda s: (s.start, s.end, s.id))
+    free_at: list[tuple[int, int]] = []          # (minute room becomes free, room number)
+    assignments: dict[str, int] = {}
+    next_room = 1
+    rooms_used = 0
+
+    for session in ordered:
+        if free_at and free_at[0][0] &lt;= session.start:
+            _, room = heapq.heappop(free_at)     # earliest-free room is available
+        else:
+            room = next_room                     # every existing room is still busy
+            next_room += 1
+            rooms_used += 1
+
+        heapq.heappush(free_at, (session.end, room))
+        assignments[session.id] = room
+
+    return RoomPlan(rooms_used, assignments, peak_overlap)
+
+
+def render_plan(sessions: list[Session], plan: RoomPlan) -&gt; str:
+    """Human-readable timetable, one block per room."""
+    from .intervals import clock
+
+    lines = [f"{plan.rooms_used} room(s), peak overlap {plan.peak_overlap}, "
+             f"minimal: {plan.is_minimal}"]
+    for room in range(1, plan.rooms_used + 1):
+        booked = sorted((s for s in sessions if plan.assignments[s.id] == room),
+                        key=lambda s: s.start)
+        lines.append(f"\nRoom {room}")
+        for session in booked:
+            lines.append(f"  {clock(session.start)}-{clock(session.end)}  "
+                         f"{session.id}  {session.title} ({session.students})")
+    return "\n".join(lines)</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_rooms.py</span>
+        <pre><code>from tempo.greedy import count_overlap_peak
+from tempo.intervals import Session, load_sessions
+from tempo.rooms import allocate_rooms
+
+
+def test_back_to_back_sessions_share_one_room():
+    sessions = [Session(480, 540, "a"), Session(540, 600, "b"), Session(600, 660, "c")]
+    plan = allocate_rooms(sessions, count_overlap_peak(sessions))
+    assert plan.rooms_used == 1
+    assert plan.assignments == {"a": 1, "b": 1, "c": 1}
+
+
+def test_overlapping_sessions_get_separate_rooms():
+    sessions = [Session(480, 600, "a"), Session(540, 660, "b"), Session(570, 690, "c")]
+    plan = allocate_rooms(sessions, count_overlap_peak(sessions))
+    assert plan.rooms_used == 3
+
+
+def test_room_is_reused_once_the_earliest_session_ends():
+    sessions = [Session(480, 600, "a"), Session(540, 660, "b"), Session(600, 720, "c")]
+    plan = allocate_rooms(sessions, count_overlap_peak(sessions))
+    assert plan.rooms_used == 2
+    assert plan.assignments["c"] == plan.assignments["a"]
+
+
+def test_assignment_never_double_books_a_room():
+    sessions = load_sessions("data/sessions.csv")
+    plan = allocate_rooms(sessions, count_overlap_peak(sessions))
+
+    by_room: dict[int, list[Session]] = {}
+    for session in sessions:
+        by_room.setdefault(plan.assignments[session.id], []).append(session)
+
+    for booked in by_room.values():
+        booked.sort(key=lambda s: s.start)
+        for earlier, later in zip(booked, booked[1:]):
+            assert earlier.end &lt;= later.start
+
+
+def test_every_session_is_assigned():
+    sessions = load_sessions("data/sessions.csv")
+    plan = allocate_rooms(sessions, count_overlap_peak(sessions))
+    assert set(plan.assignments) == {s.id for s in sessions}
+    assert plan.is_minimal</code></pre>
+      </div>
+
+      <p>
+        Interval graphs have a property worth stating: the minimum number of rooms equals the maximum number of
+        simultaneously overlapping sessions. Your allocator therefore has a certificate of optimality — if
+        <code>is_minimal</code> is <code>True</code>, the answer is provably the best possible, with no brute force
+        needed. That is a strong claim to put in a report, and <code>test_assignment_never_double_books_a_room</code>
+        is what makes it trustworthy.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The fixture allocates 2 rooms and <code>is_minimal</code> is
+          <code>True</code>. Print the rendered plan and read it: no room holds two overlapping sessions, and every
+          session appears exactly once.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Benchmark the growth, and show greedy losing</h2>
+      </div>
+
+      <p>
+        Two things to measure. First, that DP and greedy both scale as <code>n log n</code> while brute force
+        explodes — that is the algorithmic argument. Second, the value gap between greedy and DP on realistic data,
+        which is the practical argument for the harder algorithm.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/bench.py</span>
+        <pre><code>"""Timing and value-gap measurements for the report."""
+
+import random
+import statistics
+import timeit
+
+from tempo.dp import best_schedule
+from tempo.greedy import count_overlap_peak, max_sessions
+from tempo.intervals import Session
+from tempo.rooms import allocate_rooms
+
+
+def make_sessions(count: int, seed: int = 4) -&gt; list[Session]:
+    """Sessions on a 9-hour day, 15-minute granularity, 10-45 minutes long."""
+    rng = random.Random(seed)
+    sessions = []
+    for i in range(count):
+        start = rng.randrange(480, 1020, 15)
+        length = rng.choice([15, 20, 30, 45])
+        sessions.append(Session(start, start + length, f"S{i:05d}",
+                                students=rng.randint(1, 60)))
+    return sessions
+
+
+def time_ms(func, *args, repeat: int = 3) -&gt; float:
+    samples = timeit.repeat(lambda: func(*args), number=1, repeat=repeat)
+    return statistics.median(samples) * 1000
+
+
+def bench_scaling() -&gt; None:
+    print(f"{'n':&gt;7} {'greedy ms':&gt;10} {'dp ms':&gt;10} {'rooms ms':&gt;10}")
+    for n in (100, 500, 1_000, 5_000, 20_000):
+        sessions = make_sessions(n)
+        peak = count_overlap_peak(sessions)
+        print(f"{n:&gt;7} {time_ms(max_sessions, sessions):&gt;10.2f} "
+              f"{time_ms(best_schedule, sessions):&gt;10.2f} "
+              f"{time_ms(allocate_rooms, sessions, peak):&gt;10.2f}")
+
+
+def value_gap(trials: int = 200) -&gt; None:
+    """How much value does greedy leave on the table?"""
+    ratios = []
+    for seed in range(trials):
+        sessions = make_sessions(40, seed)
+        greedy_value = sum(s.students for s in max_sessions(sessions))
+        dp_value, _ = best_schedule(sessions)
+        if dp_value:
+            ratios.append(greedy_value / dp_value)
+
+    print(f"\ngreedy / optimal value over {trials} random instances")
+    print(f"  mean   {statistics.mean(ratios):.3f}")
+    print(f"  median {statistics.median(ratios):.3f}")
+    print(f"  worst  {min(ratios):.3f}")
+
+
+def brute_force_growth() -&gt; None:
+    """Stop at n=16: 2^16 subsets is already a second, and the curve is obvious."""
+    from tempo.brute import brute_force
+
+    print(f"\n{'n':&gt;5} {'brute force ms':&gt;15}")
+    for n in (10, 12, 14, 16):
+        sessions = make_sessions(n)
+        print(f"{n:&gt;5} {time_ms(brute_force, sessions):&gt;15.1f}")
+
+
+if __name__ == "__main__":
+    bench_scaling()
+    value_gap()
+    brute_force_growth()</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>Question</th><th>Greedy</th><th>DP</th><th>Brute force</th></tr></thead>
+        <tbody>
+          <tr><td>Max sessions</td><td>Optimal, O(n log n)</td><td>Also optimal, more work</td><td>Optimal, O(2ⁿ)</td></tr>
+          <tr><td>Max value</td><td>Suboptimal (see counterexample)</td><td>Optimal, O(n log n)</td><td>Optimal, O(2ⁿ)</td></tr>
+          <tr><td>Rooms needed</td><td>Heap sweep, optimal</td><td>Not applicable</td><td>Impractical</td></tr>
+        </tbody>
+      </table>
+
+      <p>
+        Expect the value gap to be modest — often 80–95% of optimal — because greedy is a good heuristic even when
+        it is not exact. That is the interesting finding, not a disappointment: it tells you when shipping the
+        simpler algorithm is defensible, and it is the kind of nuance a rubric calls "critical evaluation".
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m tempo.bench</code> prints a scaling table, a value-gap
+          summary and a brute-force growth line that is clearly superlinear. You can point at the row where 2ⁿ
+          becomes unusable.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — CLI, report, and the questions you will be asked</h2>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tempo/cli.py</span>
+        <pre><code>"""python -m tempo.cli plan data/sessions.csv --objective students"""
+
+import argparse
+
+from .dp import best_schedule
+from .greedy import count_overlap_peak, max_sessions
+from .intervals import clock, load_sessions
+from .rooms import allocate_rooms, render_plan
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(prog="tempo")
+    parser.add_argument("csv")
+    parser.add_argument("--objective", choices=["count", "students"], default="count",
+                        help="maximise the number of sessions, or total students")
+    parser.add_argument("--rooms", action="store_true", help="print the room timetable")
+    args = parser.parse_args(argv)
+
+    sessions = load_sessions(args.csv)
+    peak = count_overlap_peak(sessions)
+
+    if args.objective == "count":
+        chosen = max_sessions(sessions)
+        print(f"{len(chosen)} sessions, {sum(s.students for s in chosen)} students")
+    else:
+        value, chosen = best_schedule(sessions)
+        print(f"{len(chosen)} sessions, {value} students (optimal value)")
+
+    for session in chosen:
+        print(f"  {clock(session.start)}-{clock(session.end)}  "
+              f"{session.id}  {session.title} ({session.students})")
+
+    if args.rooms:
+        plan = allocate_rooms(sessions, peak)
+        print()
+        print(render_plan(sessions, plan))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())</code></pre>
+      </div>
+
+      <h3>What goes in the report</h3>
+      <ul>
+        <li>The exchange argument from step 2, in your own words, in under 120 words.</li>
+        <li>The greedy counterexample, with the three sessions and both answers.</li>
+        <li>The recurrence, plus one sentence on why <code>p(j)</code> is a binary search rather than a scan.</li>
+        <li>The validity argument for the room allocator (minimum rooms = maximum overlap for interval graphs) and
+          the test that backs it.</li>
+        <li>The scaling table and the value-gap numbers, including the case where greedy is good enough.</li>
+      </ul>
+
+      <h3>The questions you will be asked</h3>
+      <ul>
+        <li><strong>Why sort by end and not by start?</strong> Earliest-finish leaves the most room for everything
+          after it; earliest-start can pick a long session that blocks several short ones. Give the two-session
+          example.</li>
+        <li><strong>Is greedy still optimal for weights?</strong> No — and you have the counterexample. This is where
+          most candidates lose marks by insisting it is.</li>
+        <li><strong>Why not memoise with <code>functools.lru_cache</code>?</strong> You can, and <code>best_value_top_down</code>
+          does; the iterative version avoids the recursion limit for large inputs and makes the memory explicit.</li>
+        <li><strong>What if a session can span rooms, or needs a specific room?</strong> Then it stops being an
+          interval-graph colouring problem and becomes bin packing, which is NP-hard. Saying "NP-hard, here is the
+          heuristic I would use" is the right answer.</li>
+        <li><strong>What about lunch breaks or room capacity?</strong> Capacity turns the problem back into weighted
+          scheduling with a constraint; note it as a limitation and say what you would add.</li>
+      </ul>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m tempo.cli plan data/sessions.csv</code> and the
+          <code>--objective students --rooms</code> variant both print sensible output, <code>pytest</code> is green,
+          and the README contains the exchange argument, the counterexample and the scaling table.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>Multi-room weighted scheduling.</strong> k rooms, weighted sessions. Greedy fails, DP does not
+          generalise directly — this is genuinely hard, and a well-argued approximation is full marks.</li>
+        <li><strong>Interval tree for conflict queries.</strong> "Which sessions clash with this new one?" in
+          O(log n + k) using an interval tree, then use it to reject bad input in the loader.</li>
+        <li><strong>Invigilator assignment.</strong> Add staff who can cover a maximum number of sessions with
+          non-overlap constraints — the same interval structure, a second optimisation layer.</li>
+        <li><strong>PDF or ICS export.</strong> Emit a calendar file per room. Trivial code, but it forces you to
+          handle timezones and is what a real timetabling tool must do.</li>
+        <li><strong>An ILP formulation.</strong> Write the problem as integer programming and solve it with a small
+          solver; compare the optimum with your DP on 30 sessions and explain when each approach is appropriate.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Correctness</td><td>25%</td><td>Half-open intervals everywhere; DP matches brute force on 40 random instances; room plan never double-books.</td></tr>
+          <tr><td>Proof &amp; reasoning</td><td>25%</td><td>Exchange argument stated correctly; the greedy counterexample demonstrates why DP is needed.</td></tr>
+          <tr><td>Complexity</td><td>20%</td><td>O(n log n) derived from the sort and the binary search, not asserted; brute force growth measured.</td></tr>
+          <tr><td>Evidence</td><td>20%</td><td>Scaling table, value-gap distribution, room plan that satisfies its optimality certificate.</td></tr>
+          <tr><td>Engineering</td><td>10%</td><td>Small modules with single responsibilities, CLI that runs, no <code>print</code> in the library.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Getting greedy right, DP right, and then claiming the DP is "better"
+          without measuring the gap. On realistic data greedy may capture 90% of the value for a quarter of the code.
+          Measure it, report it, and argue the trade-off — that is what the value-gap table is for.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="dsa-cache.html">
+        <span class="dir">Previous in series</span>
+        ← Cachewright · caches
+      </a>
+      <a class="next" href="dsa-ranges.html">
+        <span class="dir">Next in series</span>
+        Gridwatch · range queries →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Tempo, DSA Capstone 3.</span>
+  <span>Greedy · weighted interval scheduling · binary search · heaps</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data Engineer Capstone — Rideline ELT pipeline walkthrough</title>
+<meta name="description" content="Step-by-step data engineering capstone: ingest ride files idempotently, validate contracts, transform with pandas, upsert into DuckDB, orchestrate with retries and prove quality with checks.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="data-engineer">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span>Data Engineer Capstone
+    </div>
+
+    <p class="tag advanced">8 steps · Advanced</p>
+    <h1>Rideline: a data engineering capstone</h1>
+    <p class="lede">
+      You will build a real ELT pipeline for a fictional rideshare company: daily trip exports land as CSV,
+      get validated against a schema contract, are cleaned and enriched with pandas, and are upserted into an
+      analytics store in DuckDB. Run it twice and the numbers do not change. Run it after a failure and it
+      resumes. Kill it halfway and nothing is half-written. Those three properties are the whole capstone.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Restartable <code>rideline</code> pipeline + DQ report</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+, pandas, DuckDB</span></li>
+      <li><span class="label">Time</span><span class="value">20–30 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">Python files/loops, basic SQL (or the SQL capstone first)</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">The pipeline you are building</h2>
+    <div class="tree" aria-label="Pipeline architecture">
+data/landing/*.csv          one file per day, dropped by the vendor
+        │
+        ▼  ingest.py         checksum → copy to bronze, record in manifest (skip if seen)
+data/bronze/ingest_date=YYYY-MM-DD/*.csv     immutable, append-only
+        │
+        ▼  contract.py       required columns, types, allowed values → reject table
+        ▼  transform.py      dedupe, derive duration/hour/weekend, normalise zones
+rideline.duckdb
+  ├── bronze.raw_trips        exactly what was landed, with ingest metadata
+  ├── silver.trips            cleaned, typed, one row per trip
+  ├── gold.daily_city_metrics per-day KPIs for the dashboard
+  └── ops.run_log             one row per task run: status, rows, duration, error
+        │
+        ▼  quality.py        assertions → pass/fail, blocks gold refresh on hard failure
+        ▼  pipeline.py       DAG runner with retries + backfill CLI
+    </div>
+
+    <div class="note">
+      <p><strong>The one sentence to remember.</strong> A pipeline is idempotent when running it twice on the
+        same input leaves the target in the same state as running it once. Every step below is written to
+        protect that property — checksums, partition replacement, and transactions exist for that reason and
+        no other.</p>
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Set up the repo and generate fixture data</h2>
+      </div>
+
+      <p>
+        You need input that behaves like the real thing: some clean days, one day with duplicates, one with a
+        bad timestamp, one with an unknown zone, and one that is empty apart from a header. Generate it with a
+        script so the fixture is reproducible and you can regenerate 30 days whenever you want.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>mkdir rideline &amp;&amp; cd rideline
+git init
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install "pandas&gt;=2.2" "duckdb&gt;=1.0"
+
+mkdir -p rideline data/landing data/bronze scripts tests state
+touch rideline/__init__.py</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — scripts/make_fixtures.py</span>
+        <pre><code>"""Generate 14 days of vendor-style trip exports, including deliberate defects.
+
+Run this once; commit the CSVs so every marker sees the same input.
+"""
+
+import csv
+import random
+from datetime import datetime, timedelta
+from pathlib import Path
+
+OUT = Path("data/landing")
+ZONES = [f"Z{i:02d}" for i in range(1, 13)]
+STATUSES = ["completed"] * 8 + ["cancelled", "no_show"]
+
+random.seed(7)   # same data every time you regenerate
+
+
+def make_day(day: datetime, rows: int = 40) -&gt; list[dict]:
+    records = []
+    for n in range(rows):
+        requested = day + timedelta(minutes=random.randint(0, 1439))
+        pickup = requested + timedelta(minutes=random.randint(1, 12))
+        dropoff = pickup + timedelta(minutes=random.randint(4, 55))
+        trip_id = f"T{day:%Y%m%d}{n:04d}"
+        records.append({
+            "trip_id": trip_id,
+            "rider_id": f"R{random.randint(1, 300):04d}",
+            "driver_id": f"D{random.randint(1, 60):04d}",
+            "requested_at": requested.isoformat(timespec="seconds"),
+            "pickup_at": pickup.isoformat(timespec="seconds"),
+            "dropoff_at": dropoff.isoformat(timespec="seconds"),
+            "pickup_zone": random.choice(ZONES),
+            "dropoff_zone": random.choice(ZONES),
+            "fare_cents": random.randint(450, 4800),
+            "status": random.choice(STATUSES),
+        })
+    return records
+
+
+def write(path: Path, rows: list[dict]) -&gt; None:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+FIELDS = ["trip_id", "rider_id", "driver_id", "requested_at", "pickup_at",
+          "dropoff_at", "pickup_zone", "dropoff_zone", "fare_cents", "status"]
+
+OUT.mkdir(parents=True, exist_ok=True)
+start = datetime(2026, 3, 1)
+
+for offset in range(14):
+    day = start + timedelta(days=offset)
+    rows = make_day(day)
+
+    if offset == 3:                    # duplicate trips as a re-sent export
+        rows = rows + rows[:5]
+    if offset == 6:                    # a timestamp that will not parse
+        rows[2]["pickup_at"] = "2026-03-07T25:61:00"
+    if offset == 9:                    # a zone that does not exist
+        rows[4]["pickup_zone"] = "Z99"
+    if offset == 11:                   # a header-only file
+        rows = []
+
+    write(OUT / f"trips_{day:%Y-%m-%d}.csv", rows)
+
+print(f"wrote {len(list(OUT.glob('*.csv')))} files to {OUT}")</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python scripts/make_fixtures.py</code> writes 14 files. Confirm
+          <code>trips_2026-03-04.csv</code> has 45 data rows (5 duplicates) and
+          <code>trips_2026-03-12.csv</code> has only a header line.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Ingest with a checksum manifest, so re-runs are free</h2>
+      </div>
+
+      <p>
+        Ingestion copies a file from <code>landing/</code> to <code>bronze/</code> and records that it happened.
+        The record is keyed by the file's <strong>SHA-256 checksum</strong>, not its name. That single choice
+        gives you three behaviours for free: a re-sent file is skipped, a renamed file is still recognised as
+        already-loaded, and a <em>changed</em> file with the same name is treated as new data instead of being
+        silently ignored.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/ingest.py</span>
+        <pre><code>"""Land vendor files in bronze/, recording a checksum manifest so re-runs are no-ops."""
+
+import hashlib
+import json
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+LANDING = Path("data/landing")
+BRONZE = Path("data/bronze")
+MANIFEST = Path("state/ingest_manifest.json")
+
+
+def sha256_of(path: Path) -&gt; str:
+    """Hash the file in 1 MiB chunks so a large file does not load fully into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_manifest() -&gt; dict:
+    if not MANIFEST.exists():
+        return {"files": {}}
+    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+
+
+def write_manifest(manifest: dict) -&gt; None:
+    """Write atomically: a crash mid-write must not corrupt the manifest."""
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MANIFEST.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(MANIFEST)
+
+
+def source_date(path: Path) -&gt; str:
+    """Vendor filenames are trips_YYYY-MM-DD.csv; fall back to file mtime."""
+    stem = path.stem.replace("trips_", "")
+    try:
+        return datetime.strptime(stem, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+
+
+def ingest_file(path: Path, manifest: dict) -&gt; dict:
+    """Copy one file into a date-partitioned bronze folder. Idempotent by content."""
+    digest = sha256_of(path)
+
+    if digest in manifest["files"]:
+        return {"file": path.name, "status": "skipped", "reason": "checksum already ingested"}
+
+    partition = f"ingest_date={source_date(path)}"
+    target_dir = BRONZE / partition
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / path.name
+
+    # Copy first, record second: a crash between the two only causes a re-copy next
+    # run, which is harmless. Recording first would risk a manifest entry with no file.
+    shutil.copy2(path, target)
+
+    manifest["files"][digest] = {
+        "source_name": path.name,
+        "bronze_path": str(target),
+        "partition": partition,
+        "bytes": target.stat().st_size,
+        "ingested_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    write_manifest(manifest)
+
+    return {"file": path.name, "status": "landed", "path": str(target), "bytes": target.stat().st_size}
+
+
+def run_ingest() -&gt; list[dict]:
+    """Ingest every CSV currently sitting in landing/, in filename order."""
+    manifest = read_manifest()
+    results = []
+    for path in sorted(LANDING.glob("*.csv")):
+        results.append(ingest_file(path, manifest))
+    return results
+
+
+if __name__ == "__main__":
+    for record in run_ingest():
+        print(record)</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Why not just check whether the target file exists?</strong> Because "the file exists" is not
+          the same as "we loaded this data". A truncated copy would look present. Content hashing answers the
+          question that actually matters, and it survives renames and re-sends, both of which happened to you
+          in step 1 (offset 3 is a re-sent export).</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Run <code>python -m rideline.ingest</code> twice. The first run prints 14
+          <code>"landed"</code> records; the second prints 14 <code>"skipped"</code> records and
+          <code>data/bronze/</code> still contains exactly 14 files. That is idempotency at layer one.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Enforce a schema contract and quarantine bad rows</h2>
+      </div>
+
+      <p>
+        Validation has one rule: <strong>never drop a row silently.</strong> Every rejected row goes to a
+        reject table with the reason and the source file. Then you can show a data-quality number
+        ("3 of 560 rows rejected, 99.5% clean") instead of quietly producing a report from 557 rows and calling
+        it the truth.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/contract.py</span>
+        <pre><code>"""The trip schema contract: what a valid row must look like, and why rows are rejected."""
+
+from pathlib import Path
+
+import pandas as pd
+
+TRIP_COLUMNS = [
+    "trip_id", "rider_id", "driver_id", "requested_at", "pickup_at",
+    "dropoff_at", "pickup_zone", "dropoff_zone", "fare_cents", "status",
+]
+KNOWN_ZONES = {f"Z{i:02d}" for i in range(1, 13)}
+KNOWN_STATUSES = {"completed", "cancelled", "no_show"}
+TIMESTAMP_COLUMNS = ["requested_at", "pickup_at", "dropoff_at"]
+
+
+class ContractError(ValueError):
+    """The file cannot be interpreted at all (wrong header, unreadable, empty)."""
+
+
+def read_source(path: Path) -&gt; pd.DataFrame:
+    """Read with every column as text, so we control parsing instead of guessing."""
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+
+    missing = [c for c in TRIP_COLUMNS if c not in frame.columns]
+    if missing:
+        raise ContractError(f"{path.name}: missing column(s) {missing}")
+
+    frame = frame[TRIP_COLUMNS].copy()
+    frame["source_file"] = path.name
+    frame["source_row"] = range(2, len(frame) + 2)   # CSV line number, header is 1
+    return frame
+
+
+def validate(frame: pd.DataFrame) -&gt; tuple[pd.DataFrame, pd.DataFrame]:
+    """Split a raw frame into (valid, rejected).
+
+    `rejected` carries a `reason` column. A row can break several rules; we keep the
+    first reason found so the reject report stays readable, and the rule order is
+    documented in the README.
+    """
+    problems = pd.Series([""] * len(frame), index=frame.index, dtype="object")
+
+    def flag(mask: pd.Series, message: str) -&gt; None:
+        """Record a reason only for rows that have no reason yet."""
+        target = mask &amp; (problems == "")
+        problems.loc[target] = message
+
+    # 1. Required identifiers
+    for column in ("trip_id", "rider_id", "driver_id"):
+        flag(frame[column].str.strip() == "", f"{column} is blank")
+
+    # 2. Timestamps must parse
+    parsed = {}
+    for column in TIMESTAMP_COLUMNS:
+        parsed[column] = pd.to_datetime(frame[column], errors="coerce", format="ISO8601")
+        flag(parsed[column].isna(), f"{column} is not a valid timestamp")
+
+    # 3. Time order: request ≤ pickup ≤ dropoff
+    comparable = problems == ""
+    flag(comparable &amp; (parsed["pickup_at"] &lt; parsed["requested_at"]),
+         "pickup_at is before requested_at")
+    flag(comparable &amp; (parsed["dropoff_at"] &lt; parsed["pickup_at"]),
+         "dropoff_at is before pickup_at")
+
+    # 4. Closed sets
+    flag(~frame["status"].isin(KNOWN_STATUSES), "status is not a known value")
+    flag(~frame["pickup_zone"].isin(KNOWN_ZONES), "pickup_zone is not a known zone")
+    flag(~frame["dropoff_zone"].isin(KNOWN_ZONES), "dropoff_zone is not a known zone")
+
+    # 5. Numbers
+    fares = pd.to_numeric(frame["fare_cents"], errors="coerce")
+    flag(fares.isna(), "fare_cents is not numeric")
+    flag(fares.notna() &amp; (fares &lt; 0), "fare_cents is negative")
+
+    rejected_mask = problems != ""
+    rejected = frame[rejected_mask].copy()
+    rejected["reason"] = problems[rejected_mask]
+
+    valid = frame[~rejected_mask].copy()
+    for column in TIMESTAMP_COLUMNS:
+        valid[column] = parsed[column][~rejected_mask]
+    valid["fare_cents"] = fares[~rejected_mask].astype("int64")
+
+    # Duplicates within one file: keep the first, report the rest.
+    duplicated = valid.duplicated(subset=["trip_id"], keep="first")
+    if duplicated.any():
+        dupes = valid[duplicated].copy()
+        dupes["reason"] = "duplicate trip_id within file"
+        rejected = pd.concat([rejected, dupes], ignore_index=True)
+        valid = valid[~duplicated]
+
+    return valid.reset_index(drop=True), rejected.reset_index(drop=True)
+
+
+def rejection_summary(rejected: pd.DataFrame) -&gt; list[tuple[str, int]]:
+    """Reason counts, biggest first — this is the first table in your DQ report."""
+    if rejected.empty:
+        return []
+    counts = rejected["reason"].value_counts()
+    return list(counts.items())</code></pre>
+      </div>
+
+      <p>
+        Note the order of operations: cheap structural checks first, then parsing, then cross-field logic that
+        depends on parsing, then set membership. If you parse after comparing timestamps, you will compare
+        strings and discover that <code>"2026-03-01T09:00:00" &lt; "2026-03-01T10:00:00"</code> happens to work
+        for ISO dates but breaks the moment a vendor sends a different offset format.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> On the 2026-03-04 file you should get 5 rejects with reason
+          <code>"duplicate trip_id within file"</code>. On 2026-03-07 exactly one row should be rejected as
+          <code>"pickup_at is not a valid timestamp"</code>, and on 2026-03-10 one row as
+          <code>"pickup_zone is not a known zone"</code>. If any of those counts differ, print the rejected
+          frame before continuing.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Transform: derive the columns analysts actually ask for</h2>
+      </div>
+
+      <p>
+        Transformation turns typed rows into a table with meaning: trip duration in minutes, hour of day,
+        weekend flag, fare in dollars, and a coarse distance proxy. Do it in pandas and keep the function
+        <strong>pure</strong> — same input frame, same output frame, no reads, no writes. That is what lets you
+        unit-test it without a database.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/transform.py</span>
+        <pre><code>"""Derived columns and cleaning. Pure functions: no I/O, no database access."""
+
+import numpy as np
+import pandas as pd
+
+from .contract import KNOWN_ZONES
+
+# A deliberately crude speed assumption so the fixture has a distance-ish column.
+CITY_AVG_KMH = 24.0
+
+
+def add_derived_columns(valid: pd.DataFrame) -&gt; pd.DataFrame:
+    """Add duration, time buckets, money and a distance estimate."""
+    frame = valid.copy()
+
+    frame["duration_min"] = (
+        (frame["dropoff_at"] - frame["pickup_at"]).dt.total_seconds() / 60
+    ).round(2)
+
+    frame["wait_min"] = (
+        (frame["pickup_at"] - frame["requested_at"]).dt.total_seconds() / 60
+    ).round(2)
+
+    frame["fare_usd"] = (frame["fare_cents"] / 100).round(2)
+
+    frame["trip_hour"] = frame["requested_at"].dt.hour.astype("int16")
+    frame["trip_date"] = frame["requested_at"].dt.date
+    frame["is_weekend"] = frame["requested_at"].dt.dayofweek.isin([5, 6])
+
+    # Only meaningful for trips that actually moved.
+    frame["est_km"] = np.where(
+        frame["status"] == "completed",
+        (frame["duration_min"] / 60 * CITY_AVG_KMH).round(2),
+        np.nan,
+    )
+
+    # Cancelled and no-show trips carry no fare; setting 0 keeps averages honest
+    # and making the rule explicit here stops it being reinvented in every query.
+    frame.loc[frame["status"] != "completed", "fare_usd"] = 0.0
+
+    frame["ingested_at"] = pd.Timestamp.utcnow().tz_localize(None).floor("s")
+
+    return frame
+
+
+def flag_suspicious(frame: pd.DataFrame) -&gt; pd.DataFrame:
+    """Mark rows that are valid but improbable. Never delete them — the analyst decides."""
+    frame = frame.copy()
+    frame["is_suspicious"] = (
+        (frame["duration_min"] &gt; 180)
+        | (frame["wait_min"] &gt; 60)
+        | (frame["fare_usd"] &gt; 200)
+        | ((frame["status"] == "completed") &amp; (frame["duration_min"] &lt; 1))
+    )
+    return frame
+
+
+def normalise_zones(frame: pd.DataFrame) -&gt; pd.DataFrame:
+    """Uppercase and strip zone codes; raise if new unknown zones slipped past validation."""
+    frame = frame.copy()
+    for column in ("pickup_zone", "dropoff_zone"):
+        frame[column] = frame[column].str.strip().str.upper()
+
+    unexpected = (set(frame["pickup_zone"]) | set(frame["dropoff_zone"])) - KNOWN_ZONES
+    if unexpected:
+        raise ValueError(f"unexpected zones at transform time: {sorted(unexpected)}")
+    return frame
+
+
+def transform(valid: pd.DataFrame) -&gt; pd.DataFrame:
+    """The whole silver transformation, in the order the columns become available."""
+    frame = add_derived_columns(valid)
+    frame = normalise_zones(frame)
+    frame = flag_suspicious(frame)
+    return frame</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Why zero out fares for cancelled trips?</strong> Because the alternative — leaving the vendor's
+          fare on a trip that never happened — silently inflates revenue. Making the rule explicit in one
+          place means the analyst does not have to remember it, and a reviewer can find and challenge it.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Feed the 2026-03-02 file through
+          <code>read_source → validate → transform</code> and check: <code>duration_min</code> is positive for
+          completed trips, <code>trip_hour</code> is between 0 and 23, and no completed trip has
+          <code>duration_min &lt; 1</code> unless <code>is_suspicious</code> is <code>True</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — Load into DuckDB with partition replacement</h2>
+      </div>
+
+      <p>
+        The load is where most student pipelines lose idempotency: they <code>INSERT</code> every run and the
+        row count doubles. We use <strong>delete-then-insert inside one transaction, scoped to the partition
+        being loaded</strong>. Loading 2026-03-04 twice deletes the 2026-03-04 rows and reinserts the same ones,
+        so the table is unchanged — while other dates are untouched.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/load.py</span>
+        <pre><code>
+"""Load silver and gold tables into DuckDB. Every write is transactional and scoped."""
+
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+
+DB_PATH = Path("rideline.duckdb")
+
+DDL = """
+CREATE SCHEMA IF NOT EXISTS bronze;
+CREATE SCHEMA IF NOT EXISTS silver;
+CREATE SCHEMA IF NOT EXISTS gold;
+CREATE SCHEMA IF NOT EXISTS ops;
+
+CREATE TABLE IF NOT EXISTS bronze.raw_trips (
+    trip_id      VARCHAR,
+    rider_id     VARCHAR,
+    driver_id    VARCHAR,
+    requested_at VARCHAR,
+    pickup_at    VARCHAR,
+    dropoff_at   VARCHAR,
+    pickup_zone  VARCHAR,
+    dropoff_zone VARCHAR,
+    fare_cents   VARCHAR,
+    status       VARCHAR,
+    source_file  VARCHAR,
+    source_row   BIGINT,
+    ingest_date  DATE
+);
+
+CREATE TABLE IF NOT EXISTS ops.rejected_trips (
+    source_file VARCHAR,
+    source_row  BIGINT,
+    reason      VARCHAR,
+    payload     VARCHAR,
+    ingest_date DATE
+);
+
+CREATE TABLE IF NOT EXISTS silver.trips (
+    trip_id      VARCHAR PRIMARY KEY,
+    rider_id     VARCHAR,
+    driver_id    VARCHAR,
+    requested_at TIMESTAMP,
+    pickup_at    TIMESTAMP,
+    dropoff_at   TIMESTAMP,
+    pickup_zone  VARCHAR,
+    dropoff_zone VARCHAR,
+    fare_cents   BIGINT,
+    status       VARCHAR,
+    trip_date    DATE,
+    duration_min DOUBLE,
+    wait_min     DOUBLE,
+    fare_usd     DOUBLE,
+    trip_hour    SMALLINT,
+    is_weekend   BOOLEAN,
+    est_km       DOUBLE,
+    is_suspicious BOOLEAN,
+    ingest_date  DATE,
+    ingested_at  TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ops.run_log (
+    run_id      VARCHAR,
+    task        VARCHAR,
+    status      VARCHAR,
+    rows        BIGINT,
+    started_at  TIMESTAMP,
+    finished_at TIMESTAMP,
+    detail      VARCHAR
+);
+"""
+
+
+def connect(path: Path = DB_PATH) -&gt; duckdb.DuckDBPyConnection:
+    con = duckdb.connect(str(path))
+    con.execute(DDL)
+    return con
+
+
+def load_raw(con, raw: pd.DataFrame, ingest_date: str, source_name: str) -&gt; int:
+    """Bronze is append-only *per file*: replace that file's rows if we reprocess it.
+
+    `source_name` is passed in rather than read from the frame: a header-only file
+    has no rows to read it from, and it still needs its (zero) rows cleared so a
+    file that shrank on the vendor side reprocesses cleanly.
+    """
+    with con:
+        con.execute("BEGIN TRANSACTION")
+        con.execute("DELETE FROM bronze.raw_trips WHERE source_file = ?", [source_name])
+        if not raw.empty:
+            con.register("batch", raw)
+            con.execute(
+                "INSERT INTO bronze.raw_trips SELECT *, ?::DATE FROM batch",
+                [ingest_date],
+            )
+    return len(raw)
+
+
+def load_silver(con, frame: pd.DataFrame, trip_date: str) -&gt; int:
+    """Replace exactly one day of silver data, atomically.
+
+    DuckDB registers the pandas frame as a view, so no CSV or parquet round-trip is
+    needed; the INSERT ... SELECT is a set operation inside the transaction.
+    """
+    with con:
+        con.execute("BEGIN TRANSACTION")
+        con.execute("DELETE FROM silver.trips WHERE trip_date = ?::DATE", [trip_date])
+        con.register("batch", frame)
+        con.execute("""
+            INSERT INTO silver.trips
+            SELECT trip_id, rider_id, driver_id, requested_at, pickup_at, dropoff_at,
+                   pickup_zone, dropoff_zone, fare_cents, status, trip_date,
+                   duration_min, wait_min, fare_usd, trip_hour, is_weekend, est_km,
+                   is_suspicious, ?::DATE, ingested_at
+            FROM batch
+        """, [trip_date])
+        inserted = con.execute(
+            "SELECT count(*) FROM silver.trips WHERE trip_date = ?::DATE", [trip_date]
+        ).fetchone()[0]
+    return inserted
+
+
+def load_rejects(con, rejected: pd.DataFrame, ingest_date: str) -&gt; int:
+    if rejected.empty:
+        return 0
+    payload = rejected.assign(
+        payload=rejected.astype(str).agg(" | ".join, axis=1)
+    )[["source_file", "source_row", "reason", "payload"]]
+
+    with con:
+        con.execute("BEGIN TRANSACTION")
+        con.execute("DELETE FROM ops.rejected_trips WHERE ingest_date = ?::DATE", [ingest_date])
+        con.register("batch", payload)
+        con.execute("INSERT INTO ops.rejected_trips SELECT *, ?::DATE FROM batch", [ingest_date])
+    return len(payload)</code></pre>
+      </div>
+
+      <p>
+        The <code>silver.trips</code> primary key on <code>trip_id</code> is a second safety net: even if a
+        partition-scoped delete went wrong, DuckDB refuses to store two rows with the same trip id. Constraints
+        you never hit are still worth having, because they fail loudly instead of doubling your revenue figure.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong>
+          <code>SELECT count(*) FROM silver.trips;</code> returns the same number after running the load for a
+          date twice. Then check the rejection table:
+          <code>SELECT ingest_date, count(*) FROM ops.rejected_trips GROUP BY 1 ORDER BY 1;</code>
+          should show 5 on 2026-03-04, 1 on 2026-03-07 and 1 on 2026-03-10.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Orchestrate with a tiny DAG runner, retries and backfill</h2>
+      </div>
+
+      <p>
+        You do not need Airflow to demonstrate orchestration. You need dependency order, retries with backoff,
+        a run log, and a date range you can replay. Sixty lines cover all four, and you can explain every one of
+        them in a viva — which is more than most candidates can say about their Airflow DAG.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/pipeline.py</span>
+        <pre><code>"""A minimal DAG runner: ordered tasks, bounded retries, run logging, backfill CLI."""
+
+import argparse
+import time
+import traceback
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Callable
+
+import duckdb
+
+from . import ingest, load
+from .contract import read_source, validate
+from .quality import run_checks
+from .transform import transform
+
+
+@dataclass
+class Task:
+    """One unit of work. `depends_on` names other task names in the same DAG."""
+
+    name: str
+    func: Callable[[dict], int]
+    depends_on: list[str] = field(default_factory=list)
+    retries: int = 1
+
+
+def log_run(con: duckdb.DuckDBPyConnection, run_id: str, task: str, status: str,
+            rows: int, started, finished, detail: str = "") -&gt; None:
+    con.execute(
+        "INSERT INTO ops.run_log VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [run_id, task, status, rows, started, finished, detail[:500]],
+    )
+
+
+def run_dag(tasks: list[Task], context: dict, con: duckdb.DuckDBPyConnection) -&gt; dict:
+    """Execute tasks in dependency order, retrying transient failures.
+
+    A task only runs when every task it depends on succeeded; otherwise the whole
+    run stops. That is deliberate: continuing after a failed ingest produces a
+    half-loaded table that looks fine in a dashboard.
+    """
+    done: dict[str, bool] = {}
+    results: dict[str, int] = {}
+
+    for task in tasks:
+        unmet = [dep for dep in task.depends_on if not done.get(dep)]
+        if unmet:
+            raise RuntimeError(f"{task.name}: dependencies not satisfied: {unmet}")
+
+        attempt = 0
+        while True:
+            started = time.time()
+            try:
+                rows = task.func(context)
+                done[task.name] = True
+                results[task.name] = rows
+                log_run(con, context["run_id"], task.name, "success", rows,
+                        context["started_at"], time.time())
+                print(f"  ✓ {task.name}: {rows} rows ({time.time() - started:.1f}s)")
+                break
+            except Exception as exc:                       # noqa: BLE001 - boundary
+                attempt += 1
+                log_run(con, context["run_id"], task.name, "failed", 0,
+                        context["started_at"], time.time(),
+                        detail=f"attempt {attempt}: {exc}")
+                if attempt &gt; task.retries:
+                    print(f"  ✗ {task.name} failed after {attempt} attempt(s)")
+                    traceback.print_exc()
+                    raise
+                sleep_for = 2 ** attempt            # 2s, 4s, 8s
+                print(f"  ! {task.name} failed ({exc}); retrying in {sleep_for}s")
+                time.sleep(sleep_for)
+
+    return results
+
+
+# ---------------------------------------------------------------- tasks
+
+
+def task_ingest(ctx: dict) -&gt; int:
+    return sum(1 for r in ingest.run_ingest() if r["status"] == "landed")
+
+
+def task_process_day(ctx: dict) -&gt; int:
+    """Validate, transform and load one ingest date. Scoped, therefore restartable."""
+    con = ctx["con"]
+    ingest_date = ctx["ingest_date"]
+    folder = Path("data/bronze") / f"ingest_date={ingest_date}"
+    files = sorted(folder.glob("*.csv"))
+    if not files:
+        raise FileNotFoundError(f"no bronze files for {ingest_date}")
+
+    total = 0
+    for path in files:
+        raw = read_source(path)
+        load.load_raw(con, raw, ingest_date, path.name)
+        valid, rejected = validate(raw)
+        if valid.empty:
+            load.load_rejects(con, rejected, ingest_date)
+            continue
+        frame = transform(valid)
+        load.load_silver(con, frame, ingest_date)
+        load.load_rejects(con, rejected, ingest_date)
+        total += len(frame)
+    return total
+
+
+def task_gold(ctx: dict) -&gt; int:
+    """Refresh the daily aggregate for one date — the table a dashboard would read."""
+    con = ctx["con"]
+    day = ctx["ingest_date"]
+    with con:
+        con.execute("BEGIN TRANSACTION")
+        con.execute("DELETE FROM gold.daily_city_metrics WHERE trip_date = ?::DATE", [day])
+        con.execute("""
+            INSERT INTO gold.daily_city_metrics
+            SELECT trip_date,
+                   count(*)                                        AS trips,
+                   count(*) FILTER (WHERE status = 'completed')    AS completed,
+                   round(avg(wait_min), 2)                         AS avg_wait_min,
+                   round(avg(duration_min) FILTER (WHERE status = 'completed'), 2) AS avg_duration_min,
+                   round(sum(fare_usd), 2)                         AS gross_fare_usd,
+                   round(avg(fare_usd) FILTER (WHERE status = 'completed'), 2) AS avg_fare_usd,
+                   sum(CASE WHEN is_suspicious THEN 1 ELSE 0 END)  AS suspicious
+            FROM silver.trips
+            WHERE trip_date = ?::DATE
+            GROUP BY trip_date
+        """, [day])
+        return con.execute(
+            "SELECT trips FROM gold.daily_city_metrics WHERE trip_date = ?::DATE", [day]
+        ).fetchone()[0]
+
+
+def task_quality(ctx: dict) -&gt; int:
+    failures = run_checks(ctx["con"], ctx["ingest_date"])
+    if failures:
+        raise RuntimeError(f"{len(failures)} quality check(s) failed: {failures}")
+    return 0
+
+
+def build_dag() -&gt; list[Task]:
+    return [
+        Task("ingest", task_ingest),
+        Task("process_day", task_process_day, depends_on=["ingest"], retries=2),
+        Task("gold", task_gold, depends_on=["process_day"]),
+        Task("quality", task_quality, depends_on=["gold"]),
+    ]
+
+
+def run_for_date(target: str) -&gt; dict:
+    con = load.connect()
+    started = time.time()
+    ctx = {
+        "con": con,
+        "ingest_date": target,
+        "run_id": str(uuid.uuid4())[:8],
+        "started_at": started,
+    }
+    print(f"run {ctx['run_id']} for {target}")
+    results = run_dag(build_dag(), ctx, con)
+    con.close()
+    return results
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(prog="rideline")
+    parser.add_argument("--date", help="single ingest date, YYYY-MM-DD")
+    parser.add_argument("--from", dest="start", help="backfill start date")
+    parser.add_argument("--to", dest="end", help="backfill end date")
+    args = parser.parse_args(argv)
+
+    if args.date:
+        dates = [args.date]
+    elif args.start and args.end:
+        first = date.fromisoformat(args.start)
+        last = date.fromisoformat(args.end)
+        dates = [(first + timedelta(days=i)).isoformat()
+                 for i in range((last - first).days + 1)]
+    else:
+        parser.error("pass --date, or --from with --to")
+
+    for target in dates:
+        run_for_date(target)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Backfill is the test of your design.</strong> <code>python -m rideline.pipeline --from 2026-03-01 --to 2026-03-14</code>
+          runs fourteen days in order. Then run the same command again: every task should succeed and every
+          number in <code>gold.daily_city_metrics</code> should be identical. If it is not, your partition delete
+          is scoped wrong.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> A failed task leaves a <code>failed</code> row in
+          <code>ops.run_log</code> and stops the DAG. Prove it: temporarily rename a bronze folder and run that
+          date — you should see <code>process_day</code> retried three times, then an exception, and no gold row
+          written for that day.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Data quality checks with severities</h2>
+      </div>
+
+      <p>
+        Quality checks are assertions about the target, run after loading. Two severities matter:
+        <strong>hard</strong> failures block the gold refresh (uniqueness, referential integrity, negative
+        revenue), while <strong>soft</strong> warnings get logged and reported (a quiet day, an unusual share of
+        suspicious trips). Treating every anomaly as fatal means your pipeline never runs; treating none as fatal
+        means it lies to you.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/quality.py</span>
+        <pre><code>"""Assertions about loaded data. Returns hard failures; prints soft warnings."""
+
+import duckdb
+
+HARD = "hard"
+SOFT = "soft"
+
+
+def _scalar(con, sql: str, params=None):
+    return con.execute(sql, params or []).fetchone()[0]
+
+
+def collect(con, ingest_date: str) -&gt; list[dict]:
+    """Every check returns (name, severity, passed, detail)."""
+    checks = []
+
+    def add(name, severity, value, expected, detail=""):
+        checks.append({
+            "name": name,
+            "severity": severity,
+            "passed": value == expected if expected is not None else bool(value),
+            "detail": detail or f"value={value!r} expected={expected!r}",
+        })
+
+    # --- HARD: structural guarantees ---
+    dupes = _scalar(
+        con,
+        "SELECT count(*) FROM (SELECT trip_id FROM silver.trips GROUP BY trip_id HAVING count(*) &gt; 1)",
+    )
+    add("trip_id_unique", HARD, dupes, 0, "duplicate trip ids in silver")
+
+    null_dates = _scalar(
+        con, "SELECT count(*) FROM silver.trips WHERE trip_date IS NULL")
+    add("trip_date_not_null", HARD, null_dates, 0)
+
+    negative_fare = _scalar(
+        con, "SELECT count(*) FROM silver.trips WHERE fare_usd &lt; 0")
+    add("fare_not_negative", HARD, negative_fare, 0)
+
+    orphans = _scalar(con, """
+        SELECT count(*) FROM gold.daily_city_metrics g
+        WHERE NOT EXISTS (
+            SELECT 1 FROM silver.trips s WHERE s.trip_date = g.trip_date)
+    """)
+    add("gold_has_silver_rows", HARD, orphans, 0, "gold row without backing trips")
+
+    day_rows = _scalar(
+        con, "SELECT count(*) FROM silver.trips WHERE trip_date = ?::DATE", [ingest_date])
+    add("day_loaded", HARD, day_rows, None, f"{day_rows} rows for {ingest_date}")
+
+    # --- SOFT: business expectations ---
+    share_suspicious = _scalar(con, """
+        SELECT coalesce(round(100.0 * sum(CASE WHEN is_suspicious THEN 1 ELSE 0 END) / count(*), 2), 0)
+        FROM silver.trips WHERE trip_date = ?::DATE
+    """, [ingest_date])
+    checks.append({
+        "name": "suspicious_share_under_10pct",
+        "severity": SOFT,
+        "passed": share_suspicious &lt;= 10,
+        "detail": f"{share_suspicious}% suspicious on {ingest_date}",
+    })
+
+    gold_trips = _scalar(con, """
+        SELECT coalesce(max(trips), 0) FROM gold.daily_city_metrics
+        WHERE trip_date = ?::DATE
+    """, [ingest_date])
+    add("gold_matches_silver", HARD, gold_trips, day_rows,
+        "gold trip count differs from silver row count")
+
+    return checks
+
+
+def run_checks(con, ingest_date: str) -&gt; list[str]:
+    """Print a table, return the names of hard failures (empty list == all good)."""
+    results = collect(con, ingest_date)
+    hard_failures = []
+
+    for check in results:
+        mark = "PASS" if check["passed"] else ("FAIL" if check["severity"] == HARD else "WARN")
+        print(f"  [{mark}] {check['name']:<28} {check['detail']}")
+        if not check["passed"] and check["severity"] == HARD:
+            hard_failures.append(check["name"])
+
+    return hard_failures</code></pre>
+      </div>
+
+      <p>
+        The strongest check in that list is <code>gold_matches_silver</code>. It compares a number computed two
+        different ways and catches the classic pipeline bug — an aggregation that silently filtered rows. Write
+        at least one check like that in every capstone you build.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> On a good day every line reads <code>[PASS]</code>. Now delete one row
+          from <code>gold.daily_city_metrics</code> by hand and rerun the quality task: <code>gold_matches_silver</code>
+          or <code>day_loaded</code> must fail and the DAG must stop. Restore by re-running the day.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — Observability: run log, metrics and a report you can defend</h2>
+      </div>
+
+      <p>
+        A pipeline without a run log is a black box. Ours already records every task attempt in
+        <code>ops.run_log</code>; step 8 turns that into an operational summary — success rate, p50 duration, rows
+        per layer, and the current data-quality rate. This is the file you show when asked "how would you know
+        it broke at 3am?".
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — rideline/status.py</span>
+        <pre><code>"""Print an operational summary of the pipeline from ops.run_log and the layer tables."""
+
+import duckdb
+
+from .load import connect
+
+
+def print_status(con: duckdb.DuckDBPyConnection) -&gt; None:
+    print("== pipeline health ==")
+    for row in con.execute("""
+        SELECT task,
+               count(*)                                              AS attempts,
+               sum(CASE WHEN status = 'success' THEN 1 ELSE 0 END)    AS successes,
+               round(avg(epoch(finished_at - started_at)), 2)         AS avg_seconds
+        FROM ops.run_log
+        GROUP BY task
+        ORDER BY task
+    """).fetchall():
+        print(f"  {row[0]:<12} attempts={row[1]:<4} ok={row[2]:<4} avg={row[3]}s")
+
+    print("\n== freshness ==")
+    latest = con.execute("SELECT max(trip_date), max(ingested_at) FROM silver.trips").fetchone()
+    print(f"  latest trip_date={latest[0]}  last loaded at={latest[1]}")
+
+    print("\n== volume ==")
+    for table in ("bronze.raw_trips", "silver.trips", "ops.rejected_trips", "gold.daily_city_metrics"):
+        count = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        print(f"  {table:<26} {count:&gt;8,} rows")
+
+    print("\n== quality rate ==")
+    clean = con.execute("""
+        SELECT (SELECT count(*) FROM silver.trips)               AS kept,
+               (SELECT count(*) FROM ops.rejected_trips)          AS rejected
+    """).fetchone()
+    total = clean[0] + clean[1]
+    rate = 100 * clean[0] / total if total else 0
+    print(f"  kept={clean[0]:,} rejected={clean[1]:,} clean_rate={rate:.2f}%")
+
+    print("\n== failures by date ==")
+    for row in con.execute("""
+        SELECT cast(started_at AS DATE) AS run_date, task, count(*) AS failures
+        FROM ops.run_log
+        WHERE status = 'failed'
+        GROUP BY 1, 2 ORDER BY 1 DESC LIMIT 5
+    """).fetchall():
+        print(f"  {row[0]} {row[1]:<12} {row[2]} failure(s)")
+
+
+if __name__ == "__main__":
+    connection = connect()
+    print_status(connection)
+    connection.close()</code></pre>
+      </div>
+
+      <p>
+        Bucket <code>avg_seconds</code> rather than quoting a single run: a p50 and p95 (DuckDB has
+        <code>quantile_cont</code>) tell an operator what normal looks like, and normal is what an alert needs to
+        compare against.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m rideline.status</code> prints all five sections after a
+          backfill, with a clean rate near 99% for the fixture (12 rejects out of roughly 560 rows). The
+          "failures by date" section is empty on a clean run — you are about to make that non-empty on purpose.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <p>Choose two. Each one changes a system boundary, which is what makes it a capstone task.</p>
+      <ul>
+        <li><strong>Late-arriving data.</strong> A file for 2026-03-05 arrives three days late with corrections.
+          Design the reprocessing path and prove that gold is restated correctly without touching other dates.</li>
+        <li><strong>Slowly changing dimensions.</strong> Add <code>dim_driver</code> with versioned rows
+          (<code>valid_from</code>, <code>valid_to</code>) and answer "which driver version handled each trip?".</li>
+        <li><strong>Partitioned parquet output.</strong> Write silver to <code>data/silver/trip_date=…/*.parquet</code>
+          instead of DuckDB tables and query it with DuckDB's <code>read_parquet</code> glob. Compare query time
+          against the table version and report the numbers.</li>
+        <li><strong>A real scheduler.</strong> Run the DAG on a timer with a lock file so two runs cannot overlap,
+          and demonstrate that a second run started mid-flight exits cleanly.</li>
+        <li><strong>Failure injection.</strong> Add a <code>--fail-after process_day</code> flag and prove the
+          pipeline resumes correctly, with no duplicated rows, on the next run.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Idempotency</td><td>25%</td><td>Double run and full backfill both leave identical row counts and identical gold metrics — demonstrated, not asserted.</td></tr>
+          <tr><td>Data quality</td><td>20%</td><td>Contract with explicit rules; rejects quarantined with reasons and source rows; hard/soft severities justified.</td></tr>
+          <tr><td>Orchestration</td><td>20%</td><td>Dependency order, bounded retries, per-task run log, working date-range backfill.</td></tr>
+          <tr><td>Model design</td><td>15%</td><td>Bronze/silver/gold layers have clear responsibilities; gold answers a stated question; types and keys are deliberate.</td></tr>
+          <tr><td>Operations</td><td>10%</td><td>Status report shows freshness, volume, quality rate and failure history.</td></tr>
+          <tr><td>Write-up</td><td>10%</td><td>Diagram, reproduce steps, and one honest limitation (e.g. the distance estimate is a speed assumption).</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Building the transform first because it is fun, then discovering the
+          load cannot be made idempotent without a partition key. Decide the partition key (here:
+          <code>trip_date</code>) before you write the transform — it constrains everything downstream.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="computer-science.html">
+        <span class="dir">Previous walkthrough</span>
+        ← Computer Science Capstone
+      </a>
+      <a class="next" href="sql.html">
+        <span class="dir">Next walkthrough</span>
+        SQL Capstone →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Data Engineer Capstone.</span>
+  <span>Python · pandas · DuckDB · transactional, idempotent loads</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

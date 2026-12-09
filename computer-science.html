@@ -1,0 +1,1051 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Computer Science Capstone — Feedback Lens CLI walkthrough</title>
+<meta name="description" content="A step-by-step computer science capstone: build, test and package a Python CLI that analyses course feedback, with an explanation of every line of code.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="computer-science">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span>Computer Science Capstone
+    </div>
+
+    <p class="tag intermediate">8 steps · Intermediate</p>
+    <h1>Feedback Lens: a computer science capstone</h1>
+    <p class="lede">
+      You will build a command-line tool that reads end-of-term course feedback, scores the sentiment of
+      free-text comments, and writes a Markdown report per course. The interesting part is not the sentiment
+      scoring — it is that the tool has a documented data contract, refuses bad input, is covered by tests,
+      installs as a real command, and runs in CI. That is the difference between a script and a capstone.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Installable <code>feedback-lens</code> CLI + tests</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+, pytest, argparse, GitHub Actions</span></li>
+      <li><span class="label">Time</span><span class="value">15–20 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">Functions, files, basic classes, running commands in a terminal</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">What you end up with</h2>
+    <div class="tree" aria-label="Final project structure">
+feedback-lens/
+├── pyproject.toml          # packaging + the feedback-lens command
+├── README.md
+├── data/
+│   └── raw/feedback.csv    # the input fixture you design in step 2
+├── src/feedback_lens/
+│   ├── models.py           # the Feedback record
+│   ├── loader.py           # CSV → validated records
+│   ├── analysis.py         # sentiment, themes, per-course aggregates
+│   ├── report.py           # aggregates → Markdown
+│   └── cli.py              # argparse entry point
+└── tests/
+    ├── test_loader.py
+    ├── test_analysis.py
+    └── test_report.py
+
+Then, from any terminal:
+$ feedback-lens validate data/raw/feedback.csv
+$ feedback-lens analyze data/raw/feedback.csv --out report.md --top 3
+    </div>
+
+    <div class="note">
+      <p><strong>Why this project is a capstone.</strong> Any student can write a script that prints an
+        average. A graduate should be able to define a data contract, decide what happens when the data
+        breaks it, test the decision, and explain the trade-off. Steps 2, 3 and 7 are where that happens —
+        do not skip them because they feel like admin.</p>
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Scope the tool and lay out the repository</h2>
+      </div>
+
+      <p>
+        Before writing code, write the one paragraph your examiner will ask for: who uses this, what goes in,
+        what comes out. Then create the layout that paragraph implies. We use a <code>src/</code> layout
+        because it forces the package to be installed before it can be imported — which means your packaging
+        is tested every single time you run the tool, instead of breaking on the day you hand it in.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>mkdir feedback-lens &amp;&amp; cd feedback-lens
+git init
+python -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install pytest
+
+mkdir -p src/feedback_lens tests data/raw
+touch src/feedback_lens/__init__.py</code></pre>
+      </div>
+
+      <p>Write the scope statement into <code>README.md</code> now, in your own words. A workable version:</p>
+
+      <div class="note">
+        <p><strong>Scope.</strong> Feedback Lens is a local command-line tool for a course coordinator. Input:
+          a CSV export of anonymous end-of-term feedback. Output: a Markdown report with response counts,
+          average star rating, a sentiment score per course, and the most frequent themes. Out of scope:
+          any network access, any personal data, any model training.</p>
+      </div>
+
+      <p>
+        "Out of scope" is not filler. It is what stops a capstone from growing until it never finishes, and
+        it gives you an honest answer when an examiner asks "why doesn't it do X?".
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -c "import sys; print(sys.version)"</code> reports 3.11 or
+          newer inside the activated virtualenv, and <code>git status</code> shows the repository is clean
+          with a <code>.gitignore</code> that ignores <code>.venv/</code>, <code>__pycache__/</code> and
+          <code>*.egg-info/</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Write the data contract before the code</h2>
+      </div>
+
+      <p>
+        A data contract is a written promise about the shape of your input: which columns exist, which are
+        required, what values are legal. Write it down first and the rest of the program becomes a
+        mechanical translation of the contract. Guess at it later and every function ends up with its own
+        private assumptions about the data.
+      </p>
+
+      <p>Create <code>data/raw/feedback.csv</code> with exactly these columns:</p>
+
+      <div class="code">
+        <span class="code-lang">csv</span>
+        <pre><code>submission_id,student_id,course,term,rating,comment
+S001,A104,CS101,2026-SP,5,Very clear explanations and the labs were genuinely useful
+S002,A118,CS101,2026-SP,3,The lectures were rushed near the end and not enough examples
+S003,A121,CS101,2026-SP,4,Helpful tutor hours but the assignment brief was unclear
+S004,A130,CS205,2026-SP,,Excellent project work and a fair marking scheme
+S005,A142,CS205,2026-SP,2,Extremely confusing slides and the room was never available
+S006,A155,CS205,2026-SP,5,Engaging seminars every week
+S007,A160,CS310,2026-SP,4,Useful feedback on drafts although deadlines were tight
+S008,A171,CS310,2026-SP,1,Messy submission portal and a harsh late policy
+S009,A183,CS310,2026-SP,4,Not boring at all and the reading list was excellent
+S010,A190,CS101,2026-SP,5,Great pace and helpful office hours</code></pre>
+      </div>
+
+      <p>The contract, written as a table in your README:</p>
+
+      <table>
+        <thead>
+          <tr><th>Column</th><th>Rule</th><th>On violation</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>submission_id</code></td><td>Non-empty, unique</td><td>Row rejected, reported</td></tr>
+          <tr><td><code>student_id</code></td><td>Non-empty (pseudonymous)</td><td>Row rejected, reported</td></tr>
+          <tr><td><code>course</code></td><td>Non-empty, uppercase code</td><td>Row rejected, reported</td></tr>
+          <tr><td><code>term</code></td><td>One of the known terms</td><td>Row rejected, reported</td></tr>
+          <tr><td><code>rating</code></td><td>Blank or integer 1–5</td><td>Row rejected, reported</td></tr>
+          <tr><td><code>comment</code></td><td>Free text, may be empty</td><td>Kept (rating-only response)</td></tr>
+        </tbody>
+      </table>
+
+      <p>
+        Note row <code>S009</code>: "Not boring at all". It is positive. Row <code>S005</code> contains
+        "Extremely confusing" — negative, and stronger than plain "confusing". You planted those on purpose;
+        step 4 has to handle them.
+      </p>
+
+      <h3>The record type</h3>
+      <p>
+        <code>src/feedback_lens/models.py</code> gives the contract a machine-readable form. <code>frozen=True</code>
+        makes each record immutable, so no later function can quietly rewrite a rating; if you need a changed
+        record you must build a new one, which is far easier to reason about.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — src/feedback_lens/models.py</span>
+        <pre><code>"""The one record type that flows through the whole program."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Feedback:
+    """One row of the feedback export, already validated."""
+
+    submission_id: str
+    student_id: str
+    course: str
+    term: str
+    rating: int | None      # None means "left blank"
+    comment: str
+
+    @property
+    def is_rated(self) -&gt; bool:
+        """True when the student gave a star rating at all."""
+        return self.rating is not None</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Why <code>int | None</code> and not <code>0</code>.</strong> A blank rating is not a zero;
+          averaging it as zero would drag every course score down. Encoding "missing" as its own value forces
+          every function that does arithmetic to decide what to do with it — and that decision is exactly what
+          an examiner will ask about.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> In a Python shell, <code>from feedback_lens.models import Feedback</code>
+          fails with <code>ModuleNotFoundError</code> right now. That is correct: nothing is installed yet.
+          Confirm your CSV has 6 columns and 11 lines (header + 10 rows).</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Load and validate, without crashing on bad rows</h2>
+      </div>
+
+      <p>
+        The loader's job is to turn bytes into <code>Feedback</code> objects, or to tell you precisely why it
+        could not. The design decision here is the important part: <strong>it does not raise on the first bad
+        row.</strong> A coordinator exporting 4,000 rows needs to see all 12 problems at once, not one at a
+        time. So the loader collects errors and returns both lists.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — src/feedback_lens/loader.py</span>
+        <pre><code>"""Read the feedback CSV and enforce the data contract."""
+
+import csv
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .models import Feedback
+
+REQUIRED_COLUMNS = ("submission_id", "student_id", "course", "term", "rating", "comment")
+KNOWN_TERMS = {"2025-FA", "2026-SP", "2026-FA"}
+
+
+class SchemaError(ValueError):
+    """The file does not even have the right columns, so no row can be trusted."""
+
+
+@dataclass
+class LoadResult:
+    """Validated rows, plus a human-readable reason for every row we skipped."""
+
+    rows: list[Feedback] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -&gt; bool:
+        return not self.errors
+
+
+def _parse_rating(raw: str, line_no: int) -&gt; int | None:
+    """Blank is legal; anything else must be an integer from 1 to 5."""
+    text = raw.strip()
+    if text == "":
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError(f"rating {text!r} is not a whole number") from None
+    if not 1 &lt;= value &lt;= 5:
+        raise ValueError(f"rating {value} is outside the allowed range 1-5")
+    return value
+
+
+def _build(row: dict[str, str], line_no: int) -&gt; Feedback:
+    """Apply every field rule for one row. Raises ValueError with a precise message."""
+    fields = {key: (row.get(key) or "").strip() for key in REQUIRED_COLUMNS}
+
+    for key in ("submission_id", "student_id", "course"):
+        if not fields[key]:
+            raise ValueError(f"{key} is empty")
+
+    course = fields["course"].upper()
+    if not course.isalnum():
+        raise ValueError(f"course {course!r} should be letters and digits only")
+
+    if fields["term"] not in KNOWN_TERMS:
+        raise ValueError(f"term {fields['term']!r} is not one of {sorted(KNOWN_TERMS)}")
+
+    return Feedback(
+        submission_id=fields["submission_id"],
+        student_id=fields["student_id"],
+        course=course,
+        term=fields["term"],
+        rating=_parse_rating(fields["rating"], line_no),
+        comment=fields["comment"],
+    )
+
+
+def load_feedback(path: str | Path) -&gt; LoadResult:
+    """Parse and validate a feedback CSV.
+
+    Missing columns abort the whole load: without a `rating` column, say, no row
+    can produce a meaningful report. Individual bad rows are collected instead,
+    so a coordinator sees every problem in one pass.
+    """
+    path = Path(path)
+    result = LoadResult()
+
+    if not path.exists():
+        raise FileNotFoundError(f"no such file: {path}")
+
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        missing = [c for c in REQUIRED_COLUMNS if c not in (reader.fieldnames or [])]
+        if missing:
+            raise SchemaError(f"{path.name} is missing column(s): {', '.join(missing)}")
+
+        seen: set[str] = set()
+        for line_no, row in enumerate(reader, start=2):   # line 1 is the header
+            try:
+                record = _build(row, line_no)
+            except ValueError as exc:
+                result.errors.append(f"line {line_no}: {exc}")
+                continue
+
+            if record.submission_id in seen:
+                result.errors.append(
+                    f"line {line_no}: duplicate submission_id {record.submission_id!r}")
+                continue
+
+            seen.add(record.submission_id)
+            result.rows.append(record)
+
+    return result</code></pre>
+      </div>
+
+      <p>Three details worth defending in a viva:</p>
+      <ul>
+        <li><code>utf-8-sig</code> strips the byte-order mark that Excel writes when it exports CSV. Without it
+          your first column name becomes <code>\ufeffsubmission_id</code> and every row fails with a confusing error.</li>
+        <li><code>enumerate(..., start=2)</code> makes error messages point at the line number the coordinator
+          sees in their spreadsheet.</li>
+        <li>Missing <em>columns</em> raises; bad <em>rows</em> are collected. Columns are a property of the
+          export format; rows are a property of the data quality. Different failures deserve different handling.</li>
+      </ul>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -c "from feedback_lens.loader import load_feedback; r = load_feedback('data/raw/feedback.csv'); print(len(r.rows), r.errors)"</code>
+          prints <code>10 []</code>. Now temporarily blank a <code>term</code> value and rerun: you should get
+          9 rows and one error naming the line.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Score sentiment, including negation and intensity</h2>
+      </div>
+
+      <p>
+        We use a lexicon: a small list of positive and negative words. It is transparent, deterministic, and
+        needs no model download — and crucially, you can explain every single score it produces. Two pieces of
+        context are added on top of the raw word list:
+      </p>
+
+      <ul>
+        <li><strong>Negation.</strong> If one of <code>not / never / no / hardly / without</code> appears in the
+          three words before a sentiment word, flip its sign. "Not boring" scores positive.</li>
+        <li><strong>Intensity.</strong> If an intensifier (<code>very</code>, <code>extremely</code>,
+          <code>slightly</code>) appears immediately before a sentiment word, multiply its weight.</li>
+      </ul>
+
+      <div class="code">
+        <span class="code-lang">python — src/feedback_lens/analysis.py</span>
+        <pre><code>"""Turn validated records into numbers: sentiment, themes, per-course aggregates."""
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+
+from .models import Feedback
+
+# Words are grouped, not weighted individually, so the scoring stays auditable.
+POSITIVE = {
+    "clear", "helpful", "great", "excellent", "engaging", "useful",
+    "organized", "fair", "fun", "informative", "good", "supportive",
+}
+NEGATIVE = {
+    "confusing", "rushed", "unclear", "boring", "unfair", "slow",
+    "buggy", "outdated", "harsh", "messy", "poor", "difficult",
+}
+NEGATORS = {"not", "never", "no", "hardly", "without"}
+INTENSITY = {"very": 1.5, "really": 1.5, "extremely": 2.0, "slightly": 0.5}
+
+STOPWORDS = {
+    "the", "and", "was", "were", "but", "for", "with", "that", "this", "too",
+    "all", "not", "very", "were", "have", "had", "our", "you", "your", "they",
+    "there", "here", "just", "from", "them", "then", "than", "are", "been",
+}
+TOKEN_RE = re.compile(r"[a-z']+")
+
+
+def tokenize(text: str) -&gt; list[str]:
+    """Lowercase word tokens, punctuation and digits removed."""
+    return TOKEN_RE.findall(text.lower())
+
+
+def score_sentiment(comment: str) -&gt; float:
+    """Sum signed, intensity-weighted lexicon hits across the comment.
+
+    The score is NOT normalised by length on purpose: a long rave review should
+    outrank a short one, and normalising hides the difference between "fine" and
+    "excellent, clear, helpful, engaging".
+    """
+    tokens = tokenize(comment)
+    total = 0.0
+
+    for index, token in enumerate(tokens):
+        if token in POSITIVE:
+            weight = 1.0
+        elif token in NEGATIVE:
+            weight = -1.0
+        else:
+            continue
+
+        if index &gt; 0:
+            weight *= INTENSITY.get(tokens[index - 1], 1.0)
+
+        window = tokens[max(0, index - 3):index]
+        if any(word in NEGATORS for word in window):
+            weight = -weight
+
+        total += weight
+
+    return total
+
+
+def label_for(score: float) -&gt; str:
+    """Bucket a score into a word a human can act on."""
+    if score &lt;= -0.5:
+        return "negative"
+    if score &gt;= 0.5:
+        return "positive"
+    return "neutral"
+
+
+def top_themes(comments: list[str], limit: int = 5) -&gt; list[tuple[str, int]]:
+    """Most frequent content words across comments: the 'what did they talk about' view."""
+    counter: Counter[str] = Counter()
+    for comment in comments:
+        counter.update(
+            token for token in tokenize(comment)
+            if len(token) &gt; 3 and token not in STOPWORDS
+            and token not in POSITIVE and token not in NEGATIVE
+            and token not in NEGATORS and token not in INTENSITY
+        )
+    return counter.most_common(limit)
+
+
+@dataclass(frozen=True)
+class CourseStats:
+    course: str
+    responses: int
+    rated: int                  # how many responses carried a star rating
+    average_rating: float | None
+    average_sentiment: float
+    positive_share: float       # 0.0 - 1.0
+    themes: list[tuple[str, int]]
+
+    @property
+    def verdict(self) -&gt; str:
+        return label_for(self.average_sentiment)
+
+
+def summarise_by_course(rows: list[Feedback], theme_limit: int = 3) -&gt; list[CourseStats]:
+    """Group records by course and compute every reported number in one pass.
+
+    Courses are returned worst sentiment first: the report should open with the
+    course that needs attention, not the alphabetically first one.
+    """
+    grouped: dict[str, list[Feedback]] = {}
+    for row in rows:
+        grouped.setdefault(row.course, []).append(row)
+
+    stats: list[CourseStats] = []
+    for course, group in grouped.items():
+        ratings = [r.rating for r in group if r.rating is not None]
+        scores = [score_sentiment(r.comment) for r in group]
+        labels = [label_for(s) for s in scores]
+
+        stats.append(CourseStats(
+            course=course,
+            responses=len(group),
+            rated=len(ratings),
+            average_rating=round(sum(ratings) / len(ratings), 2) if ratings else None,
+            average_sentiment=round(sum(scores) / len(scores), 2),
+            positive_share=round(labels.count("positive") / len(labels), 3),
+            themes=top_themes([r.comment for r in group], theme_limit),
+        ))
+
+    return sorted(stats, key=lambda s: s.average_sentiment)</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Test your intuition before trusting the numbers.</strong> <code>score_sentiment("Not boring at all")</code>
+          must return a positive number, and <code>score_sentiment("Extremely confusing slides")</code> must
+          return −2.0. If either is wrong, your negation window or intensifier lookup is off — fix it now, in
+          step 4, with a one-line experiment.</p>
+      </div>
+
+      <p>
+        Be honest in the write-up about what a lexicon cannot do: sarcasm, domain-specific words, and
+        negation that reaches further than three tokens. That honesty is worth marks; claiming "AI-powered
+        sentiment analysis" and then being asked how it handles "I wouldn't say it was bad" is worth the
+        opposite.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> For the fixture data, <code>CS310</code> should come out with the lowest
+          average sentiment (row S008 is strongly negative), while <code>CS101</code> and <code>CS205</code>
+          are mixed. Print <code>summarise_by_course(load_feedback(...).rows)</code> and read the ordering.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — Render a report you would actually send to a coordinator</h2>
+      </div>
+
+      <p>
+        The report function takes aggregates and returns a string. It does not print, and it does not know
+        about files — which makes it trivially testable: give it data, compare the string. Keep the
+        "where does it go" decision in the CLI.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — src/feedback_lens/report.py</span>
+        <pre><code>"""Render aggregates as a Markdown report. Pure functions only: no I/O."""
+
+from datetime import date
+
+from .analysis import CourseStats, label_for, score_sentiment
+from .models import Feedback
+
+
+def _rating_cell(stats: CourseStats) -&gt; str:
+    if stats.average_rating is None:
+        return "n/a"
+    return f"{stats.average_rating:.2f} ★ ({stats.rated}/{stats.responses} rated)"
+
+
+def _themes_cell(stats: CourseStats) -&gt; str:
+    if not stats.themes:
+        return "—"
+    return ", ".join(f"{word} ({count})" for word, count in stats.themes)
+
+
+def render_report(rows: list[Feedback], stats: list[CourseStats], top_n: int = 3) -&gt; str:
+    """Build the whole Markdown document as one string.
+
+    `top_n` controls how many most-negative comments are quoted at the end;
+    quoting evidence is what turns a table into something a coordinator can act on.
+    """
+    total = len(rows)
+    comments = [r.comment for r in rows if r.comment]
+    overall = round(sum(score_sentiment(c) for c in comments) / len(comments), 2) if comments else 0.0
+
+    lines = [
+        "# Course feedback report",
+        "",
+        f"Generated {date.today().isoformat()} · {total} responses · "
+        f"{len(stats)} courses · overall sentiment {overall:+.2f} ({label_for(overall)})",
+        "",
+        "## By course (lowest sentiment first)",
+        "",
+        "| Course | Responses | Average rating | Sentiment | Positive share | Themes |",
+        "| --- | ---: | --- | ---: | ---: | --- |",
+    ]
+
+    for stat in stats:
+        lines.append(
+            f"| {stat.course} | {stat.responses} | {_rating_cell(stat)} | "
+            f"{stat.average_sentiment:+.2f} ({stat.verdict}) | "
+            f"{stat.positive_share:.0%} | {_themes_cell(stat)} |"
+        )
+
+    lines += ["", f"## {top_n} comments most in need of a follow-up", ""]
+
+    worst = sorted(
+        (r for r in rows if r.comment),
+        key=lambda r: score_sentiment(r.comment),
+    )[:top_n]
+
+    if not worst:
+        lines.append("_No written comments were provided._")
+    for record in worst:
+        lines.append(
+            f"- **{record.course} / {record.submission_id}** "
+            f"({score_sentiment(record.comment):+.2f}): “{record.comment}”"
+        )
+
+    lines += [
+        "",
+        "---",
+        "",
+        "_Scores come from a fixed lexicon with negation and intensity handling. "
+        "They flag where to read, not what to conclude._",
+        "",
+    ]
+
+    return "\n".join(lines)</code></pre>
+      </div>
+
+      <p>
+        Two choices to note. First, the trailing caveat: a report that tells the reader how much to trust it is
+        a report people use. Second, <code>top_n</code> is a parameter, not a constant — the CLI exposes it,
+        so the behaviour is configurable without editing code.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Render the fixture data to a file and open it on GitHub or your editor's
+          Markdown preview. The course table should render as a table with numeric columns right-aligned, and
+          CS310 should be its first row.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Wire up the CLI with two subcommands</h2>
+      </div>
+
+      <p>
+        Two subcommands keep the tool honest: <code>validate</code> answers "is my export usable?" and
+        <code>analyze</code> answers "what does it say?". Splitting them means a coordinator can check a file
+        before trusting a report built from it.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — src/feedback_lens/cli.py</span>
+        <pre><code>"""Command-line entry point: `feedback-lens validate|analyze ...`."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from .analysis import summarise_by_course
+from .loader import SchemaError, load_feedback
+from .report import render_report
+
+
+def _cmd_validate(args: argparse.Namespace) -&gt; int:
+    """Report data-quality problems. Exit code 1 when anything is wrong, so CI can gate on it."""
+    try:
+        result = load_feedback(args.data)
+    except (FileNotFoundError, SchemaError) as exc:
+        print(f"unusable file: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"{len(result.rows)} valid rows in {args.data}")
+    for problem in result.errors:
+        print(f"  skipped {problem}", file=sys.stderr)
+
+    return 0 if result.ok else 1
+
+
+def _cmd_analyze(args: argparse.Namespace) -&gt; int:
+    """Build the report and write it out. Refuses to run on invalid data unless told to."""
+    try:
+        result = load_feedback(args.data)
+    except (FileNotFoundError, SchemaError) as exc:
+        print(f"unusable file: {exc}", file=sys.stderr)
+        return 2
+
+    if not result.ok and not args.skip_invalid:
+        print(f"{len(result.errors)} invalid row(s) found:", file=sys.stderr)
+        for problem in result.errors:
+            print(f"  {problem}", file=sys.stderr)
+        print("fix the file, or rerun with --skip-invalid", file=sys.stderr)
+        return 1
+
+    if not result.rows:
+        print("nothing to analyse after validation", file=sys.stderr)
+        return 1
+
+    stats = summarise_by_course(result.rows, theme_limit=args.top)
+    markdown = render_report(result.rows, stats, top_n=args.top)
+
+    if args.out == "-":
+        print(markdown)
+    else:
+        Path(args.out).write_text(markdown, encoding="utf-8")
+        print(f"wrote {args.out} ({len(result.rows)} responses, {len(stats)} courses)")
+
+    return 0
+
+
+def build_parser() -&gt; argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="feedback-lens",
+        description="Analyse course feedback CSV exports without sending data anywhere.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    validate = sub.add_parser("validate", help="check a CSV against the data contract")
+    validate.add_argument("data", type=Path, help="path to the feedback CSV")
+    validate.set_defaults(func=_cmd_validate)
+
+    analyze = sub.add_parser("analyze", help="write a Markdown report")
+    analyze.add_argument("data", type=Path, help="path to the feedback CSV")
+    analyze.add_argument("--out", default="report.md", help="output path, or - for stdout")
+    analyze.add_argument("--top", type=int, default=3, help="number of themes and worst comments")
+    analyze.add_argument("--skip-invalid", action="store_true",
+                         help="analyse the valid rows and ignore the rest")
+    analyze.set_defaults(func=_cmd_analyze)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    """Return an exit code rather than calling sys.exit, so tests can call this directly."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Exit codes are an interface.</strong> <code>0</code> success, <code>1</code> data problem,
+          <code>2</code> unusable file. That is what lets you put <code>feedback-lens validate</code> in a
+          script and fail a build when an export is broken.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m feedback_lens.cli validate data/raw/feedback.csv</code>
+          prints <code>10 valid rows</code> and exits 0 (verify with <code>echo $?</code>).
+          <code>python -m feedback_lens.cli analyze data/raw/feedback.csv --out -</code> prints the report.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Write the tests that would have caught your bugs</h2>
+      </div>
+
+      <p>
+        Do not test the happy path you already ran by hand. Test the three things most likely to break:
+        validation rules, the negation/intensity scoring, and the loader's error reporting. Each test below
+        names a specific behaviour, so a failure tells you what regressed without opening a debugger.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_loader.py</span>
+        <pre><code>import pytest
+
+from feedback_lens.loader import SchemaError, load_feedback
+
+HEADER = "submission_id,student_id,course,term,rating,comment\n"
+
+
+def write_csv(tmp_path, body: str):
+    path = tmp_path / "feedback.csv"
+    path.write_text(HEADER + body, encoding="utf-8")
+    return path
+
+
+def test_valid_row_is_parsed(tmp_path):
+    path = write_csv(tmp_path, "S1,A1,CS101,2026-SP,4,Clear lectures\n")
+    result = load_feedback(path)
+    assert result.ok
+    assert result.rows[0].rating == 4
+    assert result.rows[0].course == "CS101"
+
+
+def test_course_is_normalised_to_uppercase(tmp_path):
+    path = write_csv(tmp_path, "S1,A1,cs101,2026-SP,4,Clear\n")
+    assert load_feedback(path).rows[0].course == "CS101"
+
+
+def test_blank_rating_becomes_none(tmp_path):
+    path = write_csv(tmp_path, "S1,A1,CS101,2026-SP,,Great course\n")
+    assert load_feedback(path).rows[0].rating is None
+
+
+@pytest.mark.parametrize("rating", ["6", "0", "-1", "four"])
+def test_out_of_range_or_non_numeric_rating_is_rejected(tmp_path, rating):
+    path = write_csv(tmp_path, f"S1,A1,CS101,2026-SP,{rating},Fine\n")
+    result = load_feedback(path)
+    assert result.rows == []
+    assert len(result.errors) == 1
+
+
+def test_unknown_term_is_rejected_with_line_number(tmp_path):
+    path = write_csv(tmp_path, "S1,A1,CS101,1999-SP,4,Fine\n")
+    result = load_feedback(path)
+    assert "line 2" in result.errors[0]
+    assert "1999-SP" in result.errors[0]
+
+
+def test_duplicate_submission_id_is_reported_once(tmp_path):
+    path = write_csv(tmp_path, "S1,A1,CS101,2026-SP,4,Good\nS1,A2,CS101,2026-SP,3,Okay\n")
+    result = load_feedback(path)
+    assert len(result.rows) == 1
+    assert "duplicate" in result.errors[0]
+
+
+def test_missing_column_aborts_the_whole_file(tmp_path):
+    path = tmp_path / "broken.csv"
+    path.write_text("submission_id,student_id,course\nS1,A1,CS101\n", encoding="utf-8")
+    with pytest.raises(SchemaError):
+        load_feedback(path)</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_analysis.py</span>
+        <pre><code>from feedback_lens.analysis import label_for, score_sentiment, top_themes
+from feedback_lens.models import Feedback
+
+
+def make_row(comment: str, rating=4, course="CS101") -&gt; Feedback:
+    return Feedback("S1", "A1", course, "2026-SP", rating, comment)
+
+
+def test_plain_positive_word_scores_one():
+    assert score_sentiment("clear") == 1.0
+
+
+def test_plain_negative_word_scores_minus_one():
+    assert score_sentiment("confusing") == -1.0
+
+
+def test_intensifier_doubles_the_weight():
+    assert score_sentiment("extremely confusing") == -2.0
+
+
+def test_negation_flips_the_sign():
+    assert score_sentiment("not boring") &gt; 0
+
+
+def test_sarcasm_is_a_known_gap():
+    # Documented limitation: the lexicon reads this as positive.
+    assert score_sentiment("great, another deadline") &gt; 0
+
+
+def test_labels_have_neutral_middle():
+    assert label_for(0.0) == "neutral"
+    assert label_for(-0.5) == "negative"
+    assert label_for(0.5) == "positive"
+
+
+def test_themes_ignore_stopwords_and_sentiment_words():
+    themes = top_themes(["the lectures were clear and the slides were clear"], 5)
+    words = [word for word, _ in themes]
+    assert "clear" not in words
+    assert words[0] == "lectures"</code></pre>
+      </div>
+
+      <p>
+        That sarcasm test looks odd until you read it as documentation. Tests can record a known limitation,
+        which stops a future contributor "fixing" it by accident and stops you over-claiming in the report.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m pytest -q</code> passes. Then break something on
+          purpose — change <code>1 &lt;= value &lt;= 5</code> to <code>1 &lt;= value &lt;= 4</code> — and
+          confirm the parametrised rating test fails. A test that cannot fail is not a test.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — Package it, install it, and run it in CI</h2>
+      </div>
+
+      <p>
+        Packaging is what turns the folder into a tool. With <code>src/</code> layout and a
+        <code>[project.scripts]</code> entry, <code>pip install -e .</code> gives you a global
+        <code>feedback-lens</code> command that imports the installed package — exactly what a marker who
+        clones your repo will do.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">toml — pyproject.toml</span>
+        <pre><code>[build-system]
+requires = ["setuptools&gt;=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feedback-lens"
+version = "0.1.0"
+description = "Analyse course feedback CSV exports locally and write a Markdown report."
+requires-python = "&gt;=3.11"
+readme = "README.md"
+
+[project.optional-dependencies]
+dev = ["pytest&gt;=8"]
+
+[project.scripts]
+feedback-lens = "feedback_lens.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>python -m pip install -e ".[dev]"
+feedback-lens validate data/raw/feedback.csv
+feedback-lens analyze data/raw/feedback.csv --out report.md --top 4</code></pre>
+      </div>
+
+      <h3>CI that actually checks something</h3>
+      <p>
+        Two jobs: tests, and a real run of the tool against the fixture. The second job is the one that catches
+        packaging mistakes, because it invokes the installed command rather than the module.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">yaml — .github/workflows/ci.yml</span>
+        <pre><code>name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest
+      - name: Run the installed command end to end
+        run: |
+          feedback-lens validate data/raw/feedback.csv
+          feedback-lens analyze data/raw/feedback.csv --out report.md
+          test -s report.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-py${{ matrix.python-version }}
+          path: report.md</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Version matrix, not ceremony.</strong> Running on 3.11 and 3.12 is cheap and it is the
+          standard answer to "how do you know it works on the marker's machine?". If you use a
+          version-specific feature later, the matrix tells you immediately.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> From a fresh clone in a new virtualenv,
+          <code>pip install -e ".[dev]"</code> then <code>feedback-lens analyze ...</code> works without
+          <code>python -m</code>. Push to GitHub and both matrix jobs are green.</p>
+      </div>
+    </section>
+
+    <!-- ================= EXTEND ================= -->
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <p>Pick two. Each one forces a design change rather than more of the same code.</p>
+      <ul>
+        <li><strong>Term-over-term comparison.</strong> Compare the same course across two terms. Requires the
+          loader to accept multiple files and the report to compute a delta — a real change to the data flow.</li>
+        <li><strong>Config file.</strong> Move the lexicon, <code>KNOWN_TERMS</code> and thresholds into
+          <code>feedback-lens.toml</code>, loaded with <code>tomllib</code>. Now the contract has a
+          configuration layer, and you must decide what happens when the config is invalid.</li>
+        <li><strong>Second output format.</strong> Add <code>--format json</code> and keep the Markdown path
+          untouched. The test to write is that both formats report identical numbers from the same input.</li>
+        <li><strong>Better negation.</strong> Handle "not only clear but excellent" and measure the change
+          against a hand-labelled set of 30 comments. Report precision/recall honestly — even if it is bad.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Correctness</td><td>25%</td><td>Fixture produces the documented report; every contract rule has a test.</td></tr>
+          <tr><td>Design</td><td>25%</td><td>Loader, analysis, report and CLI are separable; pure functions where possible; errors carry line numbers.</td></tr>
+          <tr><td>Testing</td><td>20%</td><td>Edge cases (blank rating, duplicate id, bad term, negation) covered; a deliberately broken rule makes a test fail.</td></tr>
+          <tr><td>Packaging &amp; CI</td><td>15%</td><td><code>pip install -e .</code> gives a working command; CI runs tests and the command end to end.</td></tr>
+          <tr><td>Communication</td><td>15%</td><td>README states scope, contract, reproduce steps, and one honest limitation of the scoring.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Students get 90% of the way and then rush steps 7–8. The tests and the
+          installable command are most of what distinguishes a capstone from a homework exercise — leave a full
+          day for them, not the last hour.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="index.html">
+        <span class="dir">Back to</span>
+        All six projects
+      </a>
+      <a class="next" href="data-engineer.html">
+        <span class="dir">Next walkthrough</span>
+        Data Engineer Capstone →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Computer Science Capstone.</span>
+  <span>Python 3.11+ · pytest · GitHub Actions</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

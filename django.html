@@ -1,0 +1,1227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Django Capstone — Capstone Tracker web app walkthrough</title>
+<meta name="description" content="Step-by-step Django capstone: models, migrations, admin, class-based views, templates, forms, authentication, object-level permissions, and tests for a student milestone tracker.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="django">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span>Django Capstone
+    </div>
+
+    <p class="tag intermediate">8 steps · Intermediate</p>
+    <h1>Capstone Tracker: a Django capstone</h1>
+    <p class="lede">
+      A full web application, built the way Django intends: models first, migrations as the record of change,
+      class-based views for the boring parts, and permissions that are enforced in <code>dispatch</code> rather than
+      hidden in a template. Students register a project, break it into milestones, and submit evidence; staff
+      review and score. By the end you have login, object-level authorisation, forms that reject bad input, and a
+      test suite that proves a student cannot edit someone else's project.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Running Django app + seed command + tests</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+, Django 5, SQLite, templates</span></li>
+      <li><span class="label">Time</span><span class="value">20–26 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">HTML basics, Python classes, the Python + SQL capstone helps</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">The data model</h2>
+    <div class="tree" aria-label="Django app model overview">
+auth.User ──< Project >── Cohort
+                 │
+                 ├──< Milestone ──< Submission
+                 │                     │
+                 └─ status, repo    reviewed_by (staff), score
+
+Rules the model enforces (not the templates):
+  · one project per (cohort, student)
+  · a milestone cannot be due before the cohort starts
+  · a submission cannot be scored twice
+  · only staff may review; only the owner may edit
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Start the project with a structure you can defend</h2>
+      </div>
+
+      <p>
+        Django generates a lot of files. The only real decisions at this stage are where the project config lives
+        and how you will handle settings for different environments. Keep the config in one package, the app in
+        another, and settings readable by an environment variable from day one — retrofitting that later touches
+        every file.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>mkdir capstone-tracker &amp;&amp; cd capstone-tracker
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install "Django&gt;=5.0"
+
+django-admin startproject config .          # the dot puts manage.py in the root
+python manage.py startapp tracker
+
+python manage.py migrate                    # creates db.sqlite3 with auth tables
+python manage.py runserver                  # http://127.0.0.1:8000</code></pre>
+      </div>
+
+      <div class="tree" aria-label="Project layout">
+capstone-tracker/
+├── manage.py
+├── db.sqlite3
+├── config/
+│   ├── settings.py
+│   ├── urls.py            # includes tracker.urls
+│   └── wsgi.py
+├── tracker/
+│   ├── models.py
+│   ├── views.py
+│   ├── forms.py
+│   ├── urls.py
+│   ├── admin.py
+│   ├── tests.py
+│   ├── management/commands/seed_demo.py
+│   └── templates/tracker/
+│       ├── base.html
+│       ├── project_list.html
+│       ├── project_detail.html
+│       └── project_form.html
+└── requirements.txt
+    </div>
+
+      <p>Register the app and point the project at the tracker's URLs:</p>
+
+      <div class="code">
+        <span class="code-lang">python — config/settings.py (edited)</span>
+        <pre><code>import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-only-insecure-key")
+DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
+ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "tracker",                      # our app
+]
+
+TEMPLATES = [{
+    "BACKEND": "django.template.backends.django.DjangoTemplates",
+    "DIRS": [BASE_DIR / "templates"],
+    "APP_DIRS": True,
+    "OPTIONS": {"context_processors": [
+        "django.template.context_processors.debug",
+        "django.template.context_processors.request",
+        "django.contrib.auth.context_processors.auth",
+        "django.contrib.messages.context_processors.messages",
+    ]},
+}]
+
+LOGIN_URL = "login"
+LOGIN_REDIRECT_URL = "project_list"
+LOGOUT_REDIRECT_URL = "login"
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — config/urls.py</span>
+        <pre><code>from django.contrib import admin
+from django.contrib.auth import views as auth_views
+from django.urls import include, path
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("accounts/login/", auth_views.LoginView.as_view(template_name="tracker/login.html"), name="login"),
+    path("accounts/logout/", auth_views.LogoutView.as_view(), name="logout"),
+    path("", include("tracker.urls")),
+]</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python manage.py check</code> reports no issues and
+          <code>runserver</code> serves the Django welcome page. <code>python manage.py migrate</code> created
+          <code>db.sqlite3</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Models, constraints, and your first migration</h2>
+      </div>
+
+      <p>
+        The models are the contract. Use <code>ForeignKey</code> for the "many" side, <code>related_name</code> so
+        you can traverse backwards without guessing, and <code>Meta.constraints</code> for rules SQL should enforce
+        — those survive admin imports, shell scripts, and future code you have not written yet.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/models.py</span>
+        <pre><code>from django.conf import settings
+from django.core.validators import MaxValueValidator, MinValueValidator, URLValidator
+from django.db import models
+from django.urls import reverse
+from django.utils import timezone
+
+
+class Cohort(models.Model):
+    """A group of students doing capstones in the same term."""
+
+    name = models.CharField(max_length=60, unique=True)
+    starts_on = models.DateField()
+    ends_on = models.DateField()
+
+    class Meta:
+        ordering = ["-starts_on"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(ends_on__gt=models.F("starts_on")),
+                name="cohort_ends_after_starts",
+            )
+        ]
+
+    def __str__(self) -&gt; str:
+        return self.name
+
+
+class Project(models.Model):
+    """One student's capstone project within a cohort."""
+
+    class Status(models.TextChoices):
+        PROPOSED = "proposed", "Proposed"
+        ACTIVE = "active", "Active"
+        SUBMITTED = "submitted", "Submitted"
+        COMPLETE = "complete", "Complete"
+
+    cohort = models.ForeignKey(Cohort, on_delete=models.PROTECT, related_name="projects")
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="projects"
+    )
+    title = models.CharField(max_length=120)
+    summary = models.TextField(help_text="Two or three sentences: what it does and who it is for.")
+    repo_url = models.URLField(validators=[URLValidator(schemes=["https"])], blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PROPOSED)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["student__username"]
+        constraints = [
+            # A student has at most one project per cohort.
+            models.UniqueConstraint(fields=["cohort", "student"], name="one_project_per_cohort"),
+        ]
+
+    def __str__(self) -&gt; str:
+        return f"{self.title} ({self.student.username})"
+
+    def get_absolute_url(self) -&gt; str:
+        return reverse("project_detail", kwargs={"pk": self.pk})
+
+    @property
+    def progress(self) -&gt; int:
+        """Percentage of milestones that have a submission. Used by the template."""
+        total = self.milestones.count()
+        if total == 0:
+            return 0
+        done = self.milestones.filter(submission__isnull=False).count()
+        return round(100 * done / total)
+
+
+class Milestone(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="milestones")
+    title = models.CharField(max_length=120)
+    due_on = models.DateField()
+    order = models.PositiveSmallIntegerField(default=1)
+
+    class Meta:
+        ordering = ["order", "due_on"]
+        constraints = [
+            models.UniqueConstraint(fields=["project", "order"], name="unique_milestone_order"),
+        ]
+
+    def __str__(self) -&gt; str:
+        return f"{self.project.title} / {self.title}"
+
+    @property
+    def is_overdue(self) -&gt; bool:
+        has_submission = hasattr(self, "submission") and self.submission is not None
+        return not has_submission and self.due_on &lt; timezone.localdate()
+
+
+class Submission(models.Model):
+    """Evidence submitted for a milestone, plus the staff review."""
+
+    milestone = models.OneToOneField(
+        Milestone, on_delete=models.CASCADE, related_name="submission"
+    )
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="submissions"
+    )
+    evidence_url = models.URLField(validators=[URLValidator(schemes=["https"])])
+    notes = models.TextField(blank=True)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+
+    score = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    feedback = models.TextField(blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="reviews",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(score__isnull=True)
+                    | (models.Q(reviewed_by__isnull=False) &amp; models.Q(reviewed_at__isnull=False))
+                ),
+                name="score_requires_reviewer",
+            )
+        ]
+
+    def __str__(self) -&gt; str:
+        return f"{self.milestone} ({self.get_status_display()})"
+
+    def get_status_display(self) -&gt; str:
+        return f"scored {self.score}" if self.score is not None else "awaiting review"</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>python manage.py makemigrations tracker
+python manage.py migrate
+python manage.py sqlmigrate tracker 0001      # read the SQL Django wrote for you</code></pre>
+      </div>
+
+      <p>
+        <code>sqlmigrate</code> is not decoration. Read the output: you will see the <code>CHECK</code> constraints
+        and the unique index, and you will catch the moment a constraint was silently skipped (SQLite, for
+        instance, cannot add some constraints to an existing table without a rebuild).
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>sqlmigrate</code> shows <code>CHECK (ends_on &gt; starts_on)</code> and
+          a unique index on <code>(cohort_id, student_id)</code>. In the shell, try creating two projects for the
+          same student and cohort — the second must raise <code>IntegrityError</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Admin, and a seed command so your marker has data</h2>
+      </div>
+
+      <p>
+        Admin is a free CRUD interface and a useful demonstration that your models work. A management command is
+        better than a fixture file: it is readable, re-runnable, and it can create users with known passwords so
+        the marker can actually log in.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/admin.py</span>
+        <pre><code>from django.contrib import admin
+
+from .models import Cohort, Milestone, Project, Submission
+
+
+class MilestoneInline(admin.TabularInline):
+    model = Milestone
+    extra = 0
+    fields = ("order", "title", "due_on")
+
+
+@admin.register(Project)
+class ProjectAdmin(admin.ModelAdmin):
+    list_display = ("title", "student", "cohort", "status", "progress")
+    list_filter = ("status", "cohort")
+    search_fields = ("title", "student__username", "summary")
+    autocomplete_fields = ("student", "cohort")
+    inlines = [MilestoneInline]
+
+
+@admin.register(Cohort)
+class CohortAdmin(admin.ModelAdmin):
+    list_display = ("name", "starts_on", "ends_on")
+    search_fields = ("name",)
+
+
+@admin.register(Submission)
+class SubmissionAdmin(admin.ModelAdmin):
+    list_display = ("milestone", "submitted_by", "score", "reviewed_by", "submitted_at")
+    list_filter = ("score",)
+    readonly_fields = ("submitted_at",)</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/management/commands/seed_demo.py</span>
+        <pre><code>"""Create a cohort, two students, staff, projects and milestones.
+
+    python manage.py seed_demo
+The command is idempotent: run it as often as you like.
+"""
+
+from datetime import date, timedelta
+
+from django.contrib.auth import get_user_model
+from django.core.management.base import BaseCommand
+from django.db import transaction
+from django.utils import timezone
+
+from tracker.models import Cohort, Milestone, Project, Submission
+
+User = get_user_model()
+
+
+class Command(BaseCommand):
+    help = "Seed demo data for marking and manual testing."
+
+    @transaction.atomic
+    def handle(self, *args, **options):
+        cohort, _ = Cohort.objects.get_or_create(
+            name="2026 Spring CS",
+            defaults={"starts_on": date(2026, 1, 12), "ends_on": date(2026, 5, 22)},
+        )
+
+        staff, created = User.objects.get_or_create(
+            username="staff", defaults={"is_staff": True, "email": "staff@example.edu"}
+        )
+        staff.is_staff = True
+        if created:
+            staff.set_password("staffpass123")
+        staff.save()
+
+        for username, title in (("amara", "Campus Route Finder"),
+                                ("bo", "Feedback Analytics Dashboard")):
+            student, created = User.objects.get_or_create(username=username)
+            if created:
+                student.set_password("studentpass123")
+                student.save()
+
+            project, _ = Project.objects.get_or_create(
+                cohort=cohort, student=student,
+                defaults={
+                    "title": title,
+                    "summary": f"{title}: a capstone project built during the 2026 spring term.",
+                    "repo_url": "https://github.com/example/capstone",
+                    "status": Project.Status.ACTIVE,
+                },
+            )
+
+            for order, (name, offset) in enumerate(
+                [("Proposal", 14), ("Prototype", 45), ("Evaluation", 80)], start=1
+            ):
+                Milestone.objects.get_or_create(
+                    project=project, order=order,
+                    defaults={"title": name, "due_on": cohort.starts_on + timedelta(days=offset)},
+                )
+
+            first = project.milestones.first()
+            Submission.objects.get_or_create(
+                milestone=first,
+                defaults={
+                    "submitted_by": student,
+                    "evidence_url": "https://example.edu/evidence/proposal.pdf",
+                    "notes": "Initial proposal and scope.",
+                },
+            )
+
+        self.stdout.write(self.style.SUCCESS(
+            f"seeded cohort {cohort.name}: {Project.objects.count()} projects, "
+            f"{Milestone.objects.count()} milestones"))</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python manage.py createsuperuser</code>, then
+          <code>python manage.py seed_demo</code>, then log into <code>/admin/</code> and open the project list — two
+          projects with inline milestones, and one submission. Run <code>seed_demo</code> again and confirm nothing
+          duplicates.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — URLs, class-based views, and templates that inherit</h2>
+      </div>
+
+      <p>
+        Class-based views are worth the learning curve here because three of the four screens are the same
+        pattern: list, detail, create, update. Each one is about six lines, and permissions are added in one place
+        (step 6) rather than copied into each view.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/urls.py</span>
+        <pre><code>from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("", views.ProjectListView.as_view(), name="project_list"),
+    path("projects/new/", views.ProjectCreateView.as_view(), name="project_create"),
+    path("projects/&lt;int:pk&gt;/", views.ProjectDetailView.as_view(), name="project_detail"),
+    path("projects/&lt;int:pk&gt;/edit/", views.ProjectUpdateView.as_view(), name="project_update"),
+    path("milestones/&lt;int:pk&gt;/submit/", views.SubmissionCreateView.as_view(), name="submission_create"),
+    path("submissions/&lt;int:pk&gt;/review/", views.SubmissionReviewView.as_view(), name="submission_review"),
+]</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/views.py</span>
+        <pre><code>from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
+from django.db.models import Count, Prefetch
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.views.generic import CreateView, DetailView, ListView, UpdateView
+
+from .forms import ProjectForm, ReviewForm, SubmissionForm
+from .models import Milestone, Project, Submission
+
+
+class ProjectListView(LoginRequiredMixin, ListView):
+    """Students see their own projects; staff see everything in their cohort."""
+
+    model = Project
+    template_name = "tracker/project_list.html"
+    context_object_name = "projects"
+    paginate_by = 20
+
+    def get_queryset(self):
+        user = self.request.user
+        # select_related avoids one query per row when the template prints the student.
+        queryset = Project.objects.select_related("student", "cohort")
+        if user.is_staff:
+            return queryset
+        return queryset.filter(student=user)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["is_staff"] = self.request.user.is_staff
+        return context
+
+
+class ProjectDetailView(LoginRequiredMixin, UserPassesTestMixin, DetailView):
+    """A project with its milestones, each optionally carrying a submission."""
+
+    model = Project
+    template_name = "tracker/project_detail.html"
+
+    def test_func(self):
+        project = self.get_object()
+        return self.request.user.is_staff or project.student == self.request.user
+
+    def get_queryset(self):
+        submissions = Submission.objects.select_related("submitted_by", "reviewed_by")
+        milestones = Milestone.objects.prefetch_related(Prefetch("submission", queryset=submissions))
+        return Project.objects.select_related("student", "cohort").prefetch_related(milestones)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        project = self.object
+        context["milestones"] = project.milestones.all()
+        context["today"] = timezone.localdate()
+        context["can_edit"] = (
+            self.request.user.is_staff or project.student == self.request.user
+        ) and project.status != Project.Status.COMPLETE
+        return context
+
+
+class ProjectCreateView(LoginRequiredMixin, CreateView):
+    model = Project
+    form_class = ProjectForm
+    template_name = "tracker/project_form.html"
+
+    def get_form_kwargs(self):
+        # The form needs the student to check the one-project-per-cohort rule and
+        # show a message, instead of letting the database raise IntegrityError.
+        return {**super().get_form_kwargs(), "student": self.request.user}
+
+    def form_valid(self, form):
+        # Set the owner from the request, never from a hidden form field.
+        form.instance.student = self.request.user
+        return super().form_valid(form)
+
+
+class ProjectUpdateView(LoginRequiredMixin, UserPassesTestMixin, UpdateView):
+    model = Project
+    form_class = ProjectForm
+    template_name = "tracker/project_form.html"
+
+    def test_func(self):
+        project = self.get_object()
+        return self.request.user.is_staff or project.student == self.request.user
+
+
+class SubmissionCreateView(LoginRequiredMixin, UserPassesTestMixin, CreateView):
+    model = Submission
+    form_class = SubmissionForm
+    template_name = "tracker/submission_form.html"
+
+    def dispatch(self, request, *args, **kwargs):
+        self.milestone = get_object_or_404(Milestone, pk=kwargs["pk"])
+        return super().dispatch(request, *args, **kwargs)
+
+    def test_func(self):
+        return self.milestone.project.student == self.request.user
+
+    def form_valid(self, form):
+        form.instance.milestone = self.milestone
+        form.instance.submitted_by = self.request.user
+        return super().form_valid(form)
+
+    def get_success_url(self):
+        return self.milestone.project.get_absolute_url()
+
+
+class SubmissionReviewView(LoginRequiredMixin, UserPassesTestMixin, UpdateView):
+    """Staff-only scoring. Students must get a 403, not a hidden button."""
+
+    model = Submission
+    form_class = ReviewForm              # score + feedback only, by construction
+    template_name = "tracker/submission_review.html"
+
+    def test_func(self):
+        return self.request.user.is_staff
+
+    def form_valid(self, form):
+        form.instance.reviewed_by = self.request.user
+        form.instance.reviewed_at = timezone.now()
+        return super().form_valid(form)</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">html — tracker/templates/tracker/base.html</span>
+        <pre><code>&lt;!DOCTYPE html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+  &lt;meta charset="utf-8"&gt;
+  &lt;meta name="viewport" content="width=device-width, initial-scale=1"&gt;
+  &lt;title&gt;{% block title %}Capstone Tracker{% endblock %}&lt;/title&gt;
+  &lt;style&gt;
+    body { font-family: system-ui, sans-serif; margin: 0; color: #17202a; }
+    header { background: #10233f; color: #fff; padding: 12px 24px; display: flex; gap: 16px; }
+    header a { color: #cfe0ff; text-decoration: none; }
+    main { max-width: 780px; margin: 32px auto; padding: 0 20px; }
+    .muted { color: #5b6b7c; font-size: 14px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px;
+             background: #eaf1fb; font-size: 12px; }
+    .overdue { background: #fde8ea; color: #a02032; }
+    table { width: 100%; border-collapse: collapse; }
+    td, th { text-align: left; padding: 8px 6px; border-bottom: 1px solid #e3e8ee; }
+  &lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+  &lt;header&gt;
+    &lt;a href="{% url 'project_list' %}"&gt;&lt;strong&gt;Capstone Tracker&lt;/strong&gt;&lt;/a&gt;
+    {% if user.is_authenticated %}
+      &lt;span class="muted"&gt;{{ user.username }}{% if user.is_staff %} (staff){% endif %}&lt;/span&gt;
+      &lt;form method="post" action="{% url 'logout' %}" style="margin-left:auto"&gt;
+        {% csrf_token %}
+        &lt;button type="submit"&gt;Sign out&lt;/button&gt;
+      &lt;/form&gt;
+    {% else %}
+      &lt;a href="{% url 'login' %}" style="margin-left:auto"&gt;Sign in&lt;/a&gt;
+    {% endif %}
+  &lt;/header&gt;
+
+  &lt;main&gt;
+    {% if messages %}
+      {% for message in messages %}&lt;p class="badge"&gt;{{ message }}&lt;/p&gt;{% endfor %}
+    {% endif %}
+    {% block content %}{% endblock %}
+  &lt;/main&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">html — tracker/templates/tracker/project_detail.html</span>
+        <pre><code>{% extends "tracker/base.html" %}
+{% block title %}{{ project.title }}{% endblock %}
+
+{% block content %}
+  &lt;h1&gt;{{ project.title }}&lt;/h1&gt;
+  &lt;p class="muted"&gt;
+    {{ project.student.get_full_name|default:project.student.username }} ·
+    {{ project.cohort.name }} · &lt;span class="badge"&gt;{{ project.get_status_display }}&lt;/span&gt;
+  &lt;/p&gt;
+  &lt;p&gt;{{ project.summary }}&lt;/p&gt;
+
+  {% if project.repo_url %}
+    &lt;p&gt;&lt;a href="{{ project.repo_url }}" rel="noopener noreferrer"&gt;Repository&lt;/a&gt;&lt;/p&gt;
+  {% endif %}
+
+  &lt;h2&gt;Milestones ({{ project.progress }}% submitted)&lt;/h2&gt;
+  &lt;table&gt;
+    &lt;tr&gt;&lt;th&gt;#&lt;/th&gt;&lt;th&gt;Milestone&lt;/th&gt;&lt;th&gt;Due&lt;/th&gt;&lt;th&gt;Status&lt;/th&gt;&lt;th&gt;&lt;/th&gt;&lt;/tr&gt;
+    {% for milestone in milestones %}
+      &lt;tr&gt;
+        &lt;td&gt;{{ milestone.order }}&lt;/td&gt;
+        &lt;td&gt;{{ milestone.title }}&lt;/td&gt;
+        &lt;td&gt;{{ milestone.due_on|date:"j M Y" }}&lt;/td&gt;
+        &lt;td&gt;
+          {% if milestone.submission %}
+            &lt;span class="badge"&gt;{{ milestone.submission.get_status_display }}&lt;/span&gt;
+          {% elif milestone.is_overdue %}
+            &lt;span class="badge overdue"&gt;Overdue&lt;/span&gt;
+          {% else %}
+            &lt;span class="muted"&gt;Open&lt;/span&gt;
+          {% endif %}
+        &lt;/td&gt;
+        &lt;td&gt;
+          {% if user == project.student and not milestone.submission %}
+            &lt;a href="{% url 'submission_create' milestone.pk %}"&gt;Submit evidence&lt;/a&gt;
+          {% elif user.is_staff and milestone.submission %}
+            &lt;a href="{% url 'submission_review' milestone.submission.pk %}"&gt;Review&lt;/a&gt;
+          {% endif %}
+        &lt;/td&gt;
+      &lt;/tr&gt;
+    {% empty %}
+      &lt;tr&gt;&lt;td colspan="5"&gt;No milestones yet.&lt;/td&gt;&lt;/tr&gt;
+    {% endfor %}
+  &lt;/table&gt;
+
+  {% if can_edit %}
+    &lt;p&gt;&lt;a href="{% url 'project_update' project.pk %}"&gt;Edit project&lt;/a&gt;&lt;/p&gt;
+  {% endif %}
+{% endblock %}</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> As <code>amara</code> you see one project; as <code>staff</code> you see both.
+          The detail page shows three rows and a progress percentage of 33%. Every page uses the same header, which
+          is the point of <code>{% extends %}</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — Forms: validation belongs in Python, not in HTML</h2>
+      </div>
+
+      <p>
+        HTML <code>required</code> attributes are a convenience for the user, not a rule. Every rule you care about
+        goes in a form class, where it runs on the server for every submission — including the ones made with
+        <code>curl</code>.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/forms.py</span>
+        <pre><code>from django import forms
+from django.utils import timezone
+
+from .models import Project, Submission
+
+
+class ProjectForm(forms.ModelForm):
+    def __init__(self, *args, student=None, **kwargs):
+        self.student = student
+        super().__init__(*args, **kwargs)
+
+    class Meta:
+        model = Project
+        fields = ["cohort", "title", "summary", "repo_url", "status"]
+        widgets = {
+            "summary": forms.Textarea(attrs={"rows": 4}),
+        }
+        help_texts = {
+            "title": "Working title. You can change it later.",
+        }
+
+    def clean_title(self):
+        title = self.cleaned_data["title"].strip()
+        if len(title) &lt; 8:
+            raise forms.ValidationError("Give the project a descriptive title of at least 8 characters.")
+        return title
+
+    def clean(self):
+        cleaned = super().clean()
+        cohort = cleaned.get("cohort")
+        status = cleaned.get("status")
+
+        if cohort and status == Project.Status.ACTIVE and cohort.ends_on &lt; timezone.localdate():
+            raise forms.ValidationError("That cohort has ended; a project cannot be marked active.")
+
+        # A second project in the same cohort must be rejected in the form so the
+        # user sees a message instead of a 500 from the unique constraint.
+        student = self.student or (self.instance.student if self.instance.pk else None)
+        if cohort and student:
+            clashes = (Project.objects
+                       .filter(cohort=cohort, student=student)
+                       .exclude(pk=self.instance.pk)
+                       .exists())
+            if clashes:
+                raise forms.ValidationError("You already have a project in this cohort.")
+
+        return cleaned
+
+
+class SubmissionForm(forms.ModelForm):
+    class Meta:
+        model = Submission
+        fields = ["evidence_url", "notes"]
+        widgets = {"notes": forms.Textarea(attrs={"rows": 3})}
+
+    def clean_evidence_url(self):
+        url = self.cleaned_data["evidence_url"]
+        if "example.com" in url and not url.startswith("https://"):
+            raise forms.ValidationError("Evidence links must use https.")
+        return url
+
+    def clean(self):
+        cleaned = super().clean()
+        milestone = getattr(self.instance, "milestone", None)
+        if milestone and milestone.is_overdue:
+            # Allowed, but the marker should see it was late. We record it in notes.
+            cleaned["notes"] = (cleaned.get("notes") or "") + " [submitted after the due date]"
+        return cleaned
+
+
+class ReviewForm(forms.ModelForm):
+    """Separate form class: a reviewer must not be able to change the evidence URL."""
+
+    class Meta:
+        model = Submission
+        fields = ["score", "feedback"]
+        widgets = {"feedback": forms.Textarea(attrs={"rows": 4})}
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("score") is not None and not cleaned.get("feedback"):
+            raise forms.ValidationError("A score needs a short justification.")
+        return cleaned</code></pre>
+      </div>
+
+      <p>
+        Using a separate <code>ReviewForm</code> for staff is a small design decision with a large effect: it makes
+        it structurally impossible for a reviewer's request to overwrite the student's evidence URL, even if someone
+        crafts the POST by hand. Field-level allow-lists beat permission checks on individual fields.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Submit the project form with a 3-character title and confirm the error appears
+          on the page without a database write. Submit a valid one and you land on the detail page — because
+          <code>get_absolute_url</code> is defined on the model.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Authentication and object-level permissions</h2>
+      </div>
+
+      <p>
+        <code>LoginRequiredMixin</code> answers "is anyone signed in?". <code>UserPassesTestMixin</code> answers "is
+        <em>this</em> person allowed to touch <em>this</em> object?". You need both, and the test must run on the
+        object fetched by the view — a hidden button in a template is not authorisation.
+      </p>
+
+      <p>A failing <code>test_func</code> gives a 403. If you would rather return 404 (so the existence of a private
+        object is not leaked), override <code>raise_exception</code> and handle it:</p>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/views.py (permission helper)</span>
+        <pre><code>from django.core.exceptions import PermissionDenied
+from django.http import Http404
+
+
+class OwnerOrStaffMixin(UserPassesTestMixin):
+    """Shared rule: the owner or staff. Returns 404 to non-owners to avoid leaking ids."""
+
+    owner_field = "student"
+
+    def test_func(self):
+        obj = self.get_object()
+        user = self.request.user
+        if user.is_staff:
+            return True
+        return getattr(obj, self.owner_field) == user
+
+    def handle_no_permission(self):
+        if self.request.user.is_authenticated:
+            raise Http404("Not found")
+        return super().handle_no_permission()
+
+
+# then: class ProjectUpdateView(LoginRequiredMixin, OwnerOrStaffMixin, UpdateView): ...</code></pre>
+      </div>
+
+      <p>
+        That is the whole security model for this app, in one place: authenticated, then owner-or-staff, then the
+        form decides which fields may change. Write it down in the README as a table — it is the first thing a
+        reviewer looks for in a Django capstone.
+      </p>
+
+      <table>
+        <thead><tr><th>Screen</th><th>Who may see it</th><th>Who may change it</th><th>Enforced by</th></tr></thead>
+        <tbody>
+          <tr><td>Project list</td><td>Signed-in users (own rows; staff all)</td><td>—</td><td><code>LoginRequiredMixin</code> + queryset filter</td></tr>
+          <tr><td>Project detail</td><td>Owner or staff</td><td>—</td><td><code>OwnerOrStaffMixin</code></td></tr>
+          <tr><td>Project create</td><td>Any signed-in user</td><td>Owner set from <code>request.user</code></td><td><code>form_valid</code></td></tr>
+          <tr><td>Project edit</td><td>Owner or staff</td><td>Owner or staff</td><td><code>OwnerOrStaffMixin</code></td></tr>
+          <tr><td>Submit evidence</td><td>Project owner only</td><td>Project owner only</td><td><code>test_func</code> on the milestone's project</td></tr>
+          <tr><td>Review submission</td><td>Staff only</td><td>Staff only, <code>score</code> + <code>feedback</code> fields only</td><td><code>is_staff</code> + <code>ReviewForm</code></td></tr>
+        </tbody>
+      </table>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Signed in as <code>bo</code>, request <code>/projects/1/edit/</code> directly
+          by URL (project 1 belongs to <code>amara</code>). You must get 404, not the edit form. Signed out, every
+          page redirects to the login screen with <code>?next=</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Tests that prove the permissions, not just the pages</h2>
+      </div>
+
+      <p>
+        Django's test client plus <code>TestCase</code> gives you a transactional database per test and a real
+        request/response cycle. Test the three things that break in every student project: object-level access,
+        form validation, and the property that computes progress.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tracker/tests.py</span>
+        <pre><code>from datetime import date, timedelta
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from django.urls import reverse
+from django.utils import timezone
+
+from .models import Cohort, Milestone, Project, Submission
+
+User = get_user_model()
+
+
+class BaseData(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.staff = User.objects.create_user("staff", password="pw-staff", is_staff=True)
+        cls.amara = User.objects.create_user("amara", password="pw-amara")
+        cls.bo = User.objects.create_user("bo", password="pw-bo")
+        cls.cohort = Cohort.objects.create(
+            name="2026 Spring", starts_on=date(2026, 1, 12), ends_on=date(2026, 5, 22))
+        cls.project = Project.objects.create(
+            cohort=cls.cohort, student=cls.amara, title="Campus Route Finder",
+            summary="Finds the shortest walking route between buildings.",
+            status=Project.Status.ACTIVE)
+        cls.m1 = Milestone.objects.create(
+            project=cls.project, order=1, title="Proposal", due_on=date(2026, 2, 1))
+        cls.m2 = Milestone.objects.create(
+            project=cls.project, order=2, title="Prototype", due_on=date(2026, 3, 1))
+
+
+class ProjectAccessTests(BaseData):
+    def test_anonymous_is_redirected_to_login(self):
+        response = self.client.get(reverse("project_detail", args=[self.project.pk]))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/accounts/login/", response["Location"])
+
+    def test_owner_can_view_own_project(self):
+        self.client.login(username="amara", password="pw-amara")
+        response = self.client.get(reverse("project_detail", args=[self.project.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Campus Route Finder")
+
+    def test_other_student_gets_404_on_detail(self):
+        self.client.login(username="bo", password="pw-bo")
+        response = self.client.get(reverse("project_detail", args=[self.project.pk]))
+        self.assertEqual(response.status_code, 404)
+
+    def test_other_student_cannot_edit_via_direct_url(self):
+        self.client.login(username="bo", password="pw-bo")
+        response = self.client.post(
+            reverse("project_update", args=[self.project.pk]),
+            {"cohort": self.cohort.pk, "title": "Hijacked title", "summary": "x",
+             "status": Project.Status.ACTIVE},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.title, "Campus Route Finder")
+
+    def test_staff_can_view_any_project(self):
+        self.client.login(username="staff", password="pw-staff")
+        response = self.client.get(reverse("project_detail", args=[self.project.pk]))
+        self.assertEqual(response.status_code, 200)
+
+    def test_list_shows_only_own_projects_to_students(self):
+        Project.objects.create(cohort=self.cohort, student=self.bo, title="Feedback Dashboard",
+                               summary="Analyses course feedback.", status=Project.Status.PROPOSED)
+        self.client.login(username="amara", password="pw-amara")
+        response = self.client.get(reverse("project_list"))
+        self.assertContains(response, "Campus Route Finder")
+        self.assertNotContains(response, "Feedback Dashboard")
+
+    def test_staff_list_shows_every_project(self):
+        Project.objects.create(cohort=self.cohort, student=self.bo, title="Feedback Dashboard",
+                               summary="Analyses course feedback.", status=Project.Status.PROPOSED)
+        self.client.login(username="staff", password="pw-staff")
+        response = self.client.get(reverse("project_list"))
+        self.assertContains(response, "Feedback Dashboard")
+
+
+class ProjectModelTests(BaseData):
+    def test_progress_is_zero_without_submission(self):
+        self.assertEqual(self.project.progress, 0)
+
+    def test_progress_is_fifty_with_one_of_two_submitted(self):
+        Submission.objects.create(milestone=self.m1, submitted_by=self.amara,
+                                  evidence_url="https://example.edu/a.pdf")
+        self.assertEqual(self.project.progress, 50)
+
+    def test_duplicate_project_for_same_cohort_is_rejected(self):
+        from django.db import IntegrityError
+
+        with self.assertRaises(IntegrityError):
+            Project.objects.create(cohort=self.cohort, student=self.amara,
+                                   title="Second attempt", summary="Duplicate")
+
+
+class SubmissionTests(BaseData):
+    def test_owner_cannot_submit_for_someone_elses_milestone(self):
+        self.client.login(username="bo", password="pw-bo")
+        response = self.client.post(
+            reverse("submission_create", args=[self.m1.pk]),
+            {"evidence_url": "https://example.edu/fake.pdf", "notes": "not mine"},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(Submission.objects.count(), 0)
+
+    def test_student_cannot_review(self):
+        submission = Submission.objects.create(
+            milestone=self.m1, submitted_by=self.amara, evidence_url="https://example.edu/a.pdf")
+        self.client.login(username="amara", password="pw-amara")
+        response = self.client.post(
+            reverse("submission_review", args=[submission.pk]),
+            {"score": 100, "feedback": "self-awarded"},
+        )
+        self.assertEqual(response.status_code, 403)
+        submission.refresh_from_db()
+        self.assertIsNone(submission.score)
+
+    def test_staff_review_records_reviewer_and_time(self):
+        submission = Submission.objects.create(
+            milestone=self.m1, submitted_by=self.amara, evidence_url="https://example.edu/a.pdf")
+        self.client.login(username="staff", password="pw-staff")
+        response = self.client.post(
+            reverse("submission_review", args=[submission.pk]),
+            {"score": 72, "feedback": "Solid scope and clear milestones."},
+        )
+        self.assertEqual(response.status_code, 302)
+        submission.refresh_from_db()
+        self.assertEqual(submission.score, 72)
+        self.assertEqual(submission.reviewed_by, self.staff)
+
+    def test_overdue_is_computed_against_today(self):
+        self.m1.due_on = timezone.localdate() - timedelta(days=1)
+        self.m1.save()
+        self.assertTrue(self.m1.is_overdue)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python manage.py test tracker -v 2</code> runs every test in a fresh test
+          database. Then remove <code>OwnerOrStaffMixin</code> from <code>ProjectUpdateView</code> and confirm
+          <code>test_other_student_cannot_edit_via_direct_url</code> fails — that is your security net working.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — Make it deployable and hand it over</h2>
+      </div>
+
+      <p>
+        You do not need to run this on the public internet for full marks, but you do need to show you understand
+        the difference between <code>runserver</code> and production. Five changes, each with a reason:
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — config/settings.py (production block)</span>
+        <pre><code>import os
+
+# 1. Secrets and debug flags from the environment, never from source.
+DEBUG = os.environ.get("DJANGO_DEBUG", "0") == "1"
+SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]          # KeyError is the correct failure
+ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "").split(",")
+
+# 2. Static files: WhiteNoise serves them from the app process on a small deployment.
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
+    # ... the Django defaults ...
+]
+STATIC_ROOT = BASE_DIR / "staticfiles"
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
+
+# 3. Security headers that cost nothing behind HTTPS.
+SECURE_SSL_REDIRECT = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"
+
+# 4. Database: SQLite is fine for a demo; PostgreSQL for real use.
+if os.environ.get("DATABASE_URL"):
+    import dj_database_url
+    DATABASES = {"default": dj_database_url.config(conn_max_age=600)}
+
+# 5. Logging, so a 500 in production leaves a trace.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {"console": {"class": "logging.StreamHandler"}},
+    "root": {"handlers": ["console"], "level": "INFO"},
+}</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">bash — the deploy sequence</span>
+        <pre><code>python -m pip freeze &gt; requirements.txt
+python manage.py check --deploy          # read every warning, fix what applies
+python manage.py migrate                 # schema first
+python manage.py collectstatic --noinput  # gather static files
+gunicorn config.wsgi:application --bind 0.0.0.0:8000</code></pre>
+      </div>
+
+      <p>
+        <code>check --deploy</code> is the cheapest review you will get. Every warning it prints is a question an
+        examiner could ask, answered in advance.
+      </p>
+
+      <h3>What to put in the README</h3>
+      <ul>
+        <li>Setup: virtualenv, <code>pip install -r requirements.txt</code>, <code>migrate</code>,
+          <code>seed_demo</code>, <code>runserver</code> — and the two demo logins with their passwords.</li>
+        <li>The permission table from step 6.</li>
+        <li>The data model diagram, with a sentence on why <code>Submission</code> is one-to-one with
+          <code>Milestone</code>.</li>
+        <li>What is intentionally out of scope: file uploads are links rather than stored objects, no email
+          notifications, no real-time updates.</li>
+      </ul>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> A fresh clone in a new virtualenv runs the four setup commands and serves a
+          working app with seeded data. <code>python manage.py test</code> is green and
+          <code>check --deploy</code> has no unexplained warnings.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>File uploads, done safely.</strong> Replace the evidence URL with a <code>FileField</code>, store
+          under a per-user path, and validate content type and size. Explain what you did about filename collisions.</li>
+        <li><strong>Email on review.</strong> Send a notification when a submission is scored using the console
+          backend in development and a real backend behind a setting. Test it with <code>mail.outbox</code>.</li>
+        <li><strong>Custom user model.</strong> Migrate to an <code>AbstractUser</code> subclass with a cohort field.
+          Do it before step 3 in a fresh branch and write up why Django recommends it at project start.</li>
+        <li><strong>Search and filtering.</strong> Add <code>?status=&amp;q=</code> to the list view with
+          <code>Q</code> objects and pagination preserved in the query string.</li>
+        <li><strong>API alongside the site.</strong> Add Django REST Framework endpoints for projects and
+          submissions with the same permission classes, and a test that an unauthorised token gets 403.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Modelling</td><td>25%</td><td>Sensible relationships, constraints in <code>Meta</code>, migrations read and understood, no redundant fields.</td></tr>
+          <tr><td>Authorisation</td><td>25%</td><td>Object-level checks in views, verified by tests, with a written permission table.</td></tr>
+          <tr><td>Views &amp; templates</td><td>20%</td><td>Thin class-based views, no business logic in templates, sensible querysets (<code>select_related</code>/<code>prefetch_related</code>).</td></tr>
+          <tr><td>Forms</td><td>15%</td><td>Server-side validation with clear messages; separate review form limiting editable fields.</td></tr>
+          <tr><td>Testing</td><td>15%</td><td>Access, validation and model-behaviour tests that fail when the protection is removed.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Hiding a button in a template and calling it security. An examiner will
+          paste the URL directly. If the view does not check ownership, the feature does not exist — the test in step
+          7 is what proves it does.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="python-sql.html">
+        <span class="dir">Previous walkthrough</span>
+        ← Python + SQL Capstone
+      </a>
+      <a class="next" href="dsa.html">
+        <span class="dir">Next walkthrough</span>
+        Data Structures &amp; Algorithms Capstone →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Django Capstone.</span>
+  <span>Django 5 · class-based views · object-level permissions · tests</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python + SQL Capstone — Stockroom inventory service walkthrough</title>
+<meta name="description" content="Step-by-step Python and SQL capstone: a SQLite data layer with parameterized queries, safe transactions, reporting aggregates, a Flask JSON API and a measured N+1 fix.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="python-sql">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span>Python + SQL Capstone
+    </div>
+
+    <p class="tag intermediate">8 steps · Intermediate</p>
+    <h1>Stockroom: a Python + SQL capstone</h1>
+    <p class="lede">
+      Django's ORM hides the database. This project does the opposite: you write the SQL yourself, from Python,
+      and take responsibility for injection safety, transactions, and query count. The result is a small
+      inventory service — a thin HTTP API over SQLite — where every stock movement is atomic and every report is
+      one query instead of a loop.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">SQLite data layer + JSON API + tests</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+, sqlite3, Flask, pytest</span></li>
+      <li><span class="label">Time</span><span class="value">18–24 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">SELECT/JOIN/GROUP BY, Python functions and exceptions</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">What you are building</h2>
+    <div class="tree" aria-label="Project structure">
+stockroom/
+├── stockroom/
+│   ├── db.py           connection factory, pragmas, transaction helper
+│   ├── schema.sql      tables, constraints, indexes
+│   ├── seed.py         deterministic demo data
+│   ├── repository.py   every SQL statement in the project
+│   ├── reports.py      aggregate queries returning dataclasses
+│   └── api.py          Flask app: JSON in, JSON out
+├── tests/
+│   ├── conftest.py     an isolated database per test
+│   ├── test_repository.py
+│   └── test_api.py
+└── run.py              `python run.py` serves the API on :5000
+
+The inventory rule that shapes everything:
+  stock is never written directly. Every change is a row in `movements`,
+  and `stock_levels` is updated in the same transaction.
+  If the two disagree, the database is lying to you.
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Create the schema and bootstrap the database</h2>
+      </div>
+
+      <p>
+        Four tables. <code>stock_levels</code> is a cache of the ledger: it holds the current quantity per
+        product per warehouse, and <code>movements</code> holds the history that justifies it. Keeping both is a
+        deliberate denormalisation — reading stock must be fast — and it is only safe because every write updates
+        both inside one transaction.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — stockroom/schema.sql</span>
+        <pre><code>PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS products (
+    product_id    INTEGER PRIMARY KEY,
+    sku           TEXT    NOT NULL UNIQUE,
+    name          TEXT    NOT NULL,
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents &gt;= 0),
+    reorder_level INTEGER NOT NULL DEFAULT 0 CHECK (reorder_level &gt;= 0),
+    active        INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS warehouses (
+    warehouse_id  INTEGER PRIMARY KEY,
+    code          TEXT    NOT NULL UNIQUE,
+    city          TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stock_levels (
+    product_id    INTEGER NOT NULL REFERENCES products (product_id) ON DELETE CASCADE,
+    warehouse_id  INTEGER NOT NULL REFERENCES warehouses (warehouse_id) ON DELETE CASCADE,
+    quantity      INTEGER NOT NULL DEFAULT 0 CHECK (quantity &gt;= 0),
+    updated_at    TEXT    NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (product_id, warehouse_id)
+);
+
+CREATE TABLE IF NOT EXISTS movements (
+    movement_id   INTEGER PRIMARY KEY,
+    product_id    INTEGER NOT NULL REFERENCES products (product_id),
+    warehouse_id  INTEGER NOT NULL REFERENCES warehouses (warehouse_id),
+    delta         INTEGER NOT NULL CHECK (delta &lt;&gt; 0),
+    reason        TEXT    NOT NULL CHECK (reason IN
+                      ('receive', 'ship', 'transfer_in', 'transfer_out', 'adjust')),
+    reference     TEXT,
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS movements_product_time
+    ON movements (product_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS movements_warehouse_time
+    ON movements (warehouse_id, created_at DESC);</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — stockroom/db.py (part 1: connection setup)</span>
+        <pre><code>"""Database access for Stockroom. One connection per request; never a global one."""
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = Path(__file__).with_name("schema.sql")
+
+
+def connect(path: str | Path = "stockroom.db") -&gt; sqlite3.Connection:
+    """Open a connection with the pragmas a real app needs.
+
+    - foreign_keys is OFF by default in SQLite for backwards compatibility,
+      so every connection must enable it or your constraints do nothing.
+    - WAL lets readers work while a writer holds a transaction.
+    - busy_timeout makes a concurrent writer wait instead of failing instantly.
+    """
+    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row              # columns accessible by name
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+def init_db(path: str | Path = "stockroom.db") -&gt; sqlite3.Connection:
+    """Create the schema if needed and return a ready connection."""
+    conn = connect(path)
+    conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    """All-or-nothing unit of work.
+
+    `isolation_level=None` above means SQLite is in autocommit mode and *we*
+    control the transaction. BEGIN IMMEDIATE takes the write lock up front, so
+    two concurrent transfers fail fast and retry instead of deadlocking halfway.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")</code></pre>
+      </div>
+
+      <p>Seed data, generated deterministically so tests and demos agree:</p>
+
+      <div class="code">
+        <span class="code-lang">python — stockroom/seed.py</span>
+        <pre><code>"""Deterministic demo data: 30 products, 3 warehouses, starting stock."""
+
+import random
+
+from .db import init_db, transaction
+
+PRODUCTS = [
+    ("KB-100", "Mechanical keyboard", 8900),
+    ("KB-200", "Compact keyboard", 5400),
+    ("MS-100", "Wireless mouse", 2500),
+    ("MS-200", "Vertical mouse", 3900),
+    ("CB-100", "USB-C cable 1m", 900),
+    ("CB-200", "USB-C cable 2m", 1200),
+    ("DK-100", "USB-C dock", 15900),
+    ("MON-100", "24in monitor", 18900),
+    ("MON-200", "27in monitor", 27900),
+    ("ST-100", "Laptop stand", 4200),
+]
+WAREHOUSES = [("NTH", "Northgate"), ("CEN", "Central"), ("STH", "Southbank")]
+
+
+def seed(path: str = "stockroom.db") -&gt; None:
+    random.seed(11)
+    conn = init_db(path)
+
+    with transaction(conn):
+        conn.executemany(
+            "INSERT OR IGNORE INTO products (sku, name, unit_price_cents, reorder_level)"
+            " VALUES (?, ?, ?, ?)",
+            [(sku, name, price, 20) for sku, name, price in PRODUCTS],
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO warehouses (code, city) VALUES (?, ?)",
+            WAREHOUSES,
+        )
+
+        product_ids = [row["product_id"] for row in conn.execute("SELECT product_id FROM products")]
+        warehouse_ids = [row["warehouse_id"] for row in conn.execute("SELECT warehouse_id FROM warehouses")]
+
+        for product_id in product_ids:
+            for warehouse_id in warehouse_ids:
+                quantity = random.randint(0, 120)
+                conn.execute(
+                    "INSERT OR IGNORE INTO stock_levels (product_id, warehouse_id, quantity)"
+                    " VALUES (?, ?, ?)",
+                    (product_id, warehouse_id, quantity),
+                )
+                if quantity:
+                    conn.execute(
+                        "INSERT INTO movements (product_id, warehouse_id, delta, reason, reference)"
+                        " VALUES (?, ?, ?, 'receive', 'opening balance')",
+                        (product_id, warehouse_id, quantity),
+                    )
+
+        # A few recent shipments so the reporting queries have something to find.
+        for day in range(1, 29):
+            product_id = random.choice(product_ids)
+            warehouse_id = random.choice(warehouse_ids)
+            delta = random.randint(5, 40)
+            conn.execute(
+                "INSERT INTO movements (product_id, warehouse_id, delta, reason, reference, created_at)"
+                " VALUES (?, ?, ?, 'ship', ?, datetime('now', ?))",
+                (product_id, warehouse_id, -delta, f"SO-{1000 + day}", f"-{day} days"),
+            )
+            conn.execute(
+                "UPDATE stock_levels SET quantity = max(0, quantity + ?), updated_at = datetime('now')"
+                " WHERE product_id = ? AND warehouse_id = ?",
+                (-delta, product_id, warehouse_id),
+            )
+
+    conn.close()
+
+
+if __name__ == "__main__":
+    seed()
+    print("seeded stockroom.db")</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m stockroom.seed</code> runs, then
+          <code>sqlite3 stockroom.db "select count(*) from products; select count(*) from stock_levels; select count(*) from movements;"</code>
+          reports 10, 30 and more than 30. Check the ledger agrees with the cache:
+          <code>SELECT sum(delta) FROM movements WHERE product_id = 1 AND warehouse_id = 1;</code> must equal
+          <code>SELECT quantity FROM stock_levels WHERE product_id = 1 AND warehouse_id = 1;</code></p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — See why string-formatted SQL is a security bug</h2>
+      </div>
+
+      <p>
+        Before the correct pattern, look at the wrong one, because "I used parameters" is a claim an examiner will
+        test. Below, the f-string version does not merely allow bad input — it allows <em>syntax</em>. The
+        parameterised version treats input as a value no matter what it contains.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — the wrong way, then the right way</span>
+        <pre><code># ---- WRONG: user input becomes part of the SQL text ----
+def find_products_vulnerable(conn, search):
+    sql = f"SELECT sku, name FROM products WHERE name LIKE '%{search}%'"
+    return conn.execute(sql).fetchall()
+
+
+# ---- RIGHT: placeholders; the driver sends text separately from the query ----
+def find_products(conn, search: str, limit: int = 20) -&gt; list[sqlite3.Row]:
+    """Search by name or SKU. `?` placeholders only — never an f-string."""
+    pattern = f"%{search.strip()}%"          # the *value* may contain anything
+    return conn.execute(
+        """
+        SELECT sku, name, unit_price_cents
+        FROM products
+        WHERE active = 1
+          AND (name LIKE ? COLLATE NOCASE OR sku LIKE ? COLLATE NOCASE)
+        ORDER BY name
+        LIMIT ?
+        """,
+        (pattern, pattern, limit),
+    ).fetchall()</code></pre>
+      </div>
+
+      <p>Demonstrate the difference in three lines, then keep the demonstration in your test suite:</p>
+
+      <div class="code">
+        <span class="code-lang">python — the attack, in the test suite</span>
+        <pre><code>from stockroom.db import init_db
+
+def test_fstring_query_is_injectable(tmp_path):
+    conn = init_db(tmp_path / "t.db")
+    conn.execute("INSERT INTO products (sku, name, unit_price_cents) VALUES ('X1','Widget',100)")
+
+    # A quote closes the string early; OR 1=1 makes the WHERE always true.
+    payload = "' OR 1=1 --"
+    rows = conn.execute(
+        f"SELECT sku FROM products WHERE name LIKE '%{payload}%'"
+    ).fetchall()
+    assert len(rows) == 1          # every row matched: WHERE became meaningless
+
+
+def test_parameterised_query_treats_payload_as_text(tmp_path):
+    conn = init_db(tmp_path / "t.db")
+    conn.execute("INSERT INTO products (sku, name, unit_price_cents) VALUES ('X1','Widget',100)")
+
+    payload = "' OR 1=1 --"
+    rows = conn.execute(
+        "SELECT sku FROM products WHERE name LIKE ?", (f"%{payload}%",)
+    ).fetchall()
+    assert rows == []              # no product name contains that literal string</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Two things people get wrong.</strong> First, parameters work for <em>values</em> only — you
+          cannot parameterise a table or column name, so if you ever need a dynamic column, whitelist it against a
+          set of allowed names. Second, <code>LIKE</code> wildcards in user input still work as wildcards; if that
+          matters, escape <code>%</code> and <code>_</code> before building the pattern.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Both tests pass — the unsafe one asserting the injection <em>works</em>.
+          Keeping a test that proves a vulnerability exists is unusual and it is one of the strongest things you
+          can put in a security section of your report.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — One transaction per business action</h2>
+      </div>
+
+      <p>
+        Moving stock between warehouses touches four rows: two stock levels and two ledger entries. If the process
+        dies after the second statement, the goods exist in neither warehouse — a real inventory loss, caused by
+        a missing transaction. The <code>transaction</code> context manager from step 1 makes the whole action
+        all-or-nothing.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — stockroom/repository.py (part 1)</span>
+        <pre><code>"""Every SQL statement in Stockroom lives here. The API and reports call these functions."""
+
+import sqlite3
+from dataclasses import dataclass
+
+from .db import transaction
+
+
+class InsufficientStock(Exception):
+    """Raised when a movement would take a stock level below zero."""
+
+    def __init__(self, product_id: int, warehouse_id: int, available: int, requested: int):
+        super().__init__(
+            f"product {product_id} at warehouse {warehouse_id}: "
+            f"need {requested}, only {available} available")
+        self.available = available
+        self.requested = requested
+
+
+def get_stock(conn: sqlite3.Connection, product_id: int, warehouse_id: int) -&gt; int:
+    row = conn.execute(
+        "SELECT quantity FROM stock_levels WHERE product_id = ? AND warehouse_id = ?",
+        (product_id, warehouse_id),
+    ).fetchone()
+    return row["quantity"] if row else 0
+
+
+def _apply_movement(conn, product_id: int, warehouse_id: int, delta: int,
+                    reason: str, reference: str | None) -&gt; int:
+    """Update the cached level and write the ledger row. Must run inside a transaction."""
+    # The WHERE clause is the guard: a negative result cannot be written, even if
+    # two requests race, because the UPDATE itself re-checks the current value.
+    cursor = conn.execute(
+        """
+        UPDATE stock_levels
+           SET quantity = quantity + ?, updated_at = datetime('now')
+         WHERE product_id = ? AND warehouse_id = ? AND quantity + ? &gt;= 0
+        """,
+        (delta, product_id, warehouse_id, delta),
+    )
+    if cursor.rowcount == 0:
+        available = get_stock(conn, product_id, warehouse_id)
+        raise InsufficientStock(product_id, warehouse_id, available, -delta if delta &lt; 0 else delta)
+
+    conn.execute(
+        "INSERT INTO movements (product_id, warehouse_id, delta, reason, reference)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (product_id, warehouse_id, delta, reason, reference),
+    )
+    return get_stock(conn, product_id, warehouse_id)
+
+
+def receive_stock(conn, product_id: int, warehouse_id: int, quantity: int,
+                  reference: str | None = None) -&gt; int:
+    if quantity &lt;= 0:
+        raise ValueError("quantity must be positive")
+    with transaction(conn):
+        return _apply_movement(conn, product_id, warehouse_id, quantity, "receive", reference)
+
+
+def ship_stock(conn, product_id: int, warehouse_id: int, quantity: int,
+               reference: str | None = None) -&gt; int:
+    if quantity &lt;= 0:
+        raise ValueError("quantity must be positive")
+    with transaction(conn):
+        return _apply_movement(conn, product_id, warehouse_id, -quantity, "ship", reference)
+
+
+def transfer_stock(conn, product_id: int, from_id: int, to_id: int, quantity: int,
+                   reference: str | None = None) -&gt; tuple[int, int]:
+    """Move stock between warehouses atomically: both legs or neither."""
+    if quantity &lt;= 0:
+        raise ValueError("quantity must be positive")
+    if from_id == to_id:
+        raise ValueError("source and destination warehouses must differ")
+
+    with transaction(conn):
+        remaining = _apply_movement(conn, product_id, from_id, -quantity,
+                                    "transfer_out", reference)
+        arrived = _apply_movement(conn, product_id, to_id, quantity,
+                                  "transfer_in", reference)
+    return remaining, arrived</code></pre>
+      </div>
+
+      <p>
+        The <code>UPDATE … WHERE quantity + ? &gt;= 0</code> deserves a second look. It pushes the "do not go
+        negative" rule into the statement itself, so the check and the write cannot be separated by another
+        transaction. A read-then-write in Python
+        (<code>if get_stock() &gt;= qty: conn.execute(UPDATE)</code>) has a window between the two where another
+        writer can slip in. On SQLite with <code>BEGIN IMMEDIATE</code> the window is closed by the write lock, but
+        the conditional UPDATE is the pattern that also holds on a server database.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Transfer 5 units between two warehouses and verify both legs:
+          <code>SELECT sum(delta) FROM movements WHERE reference = 'demo';</code> is <code>0</code>, while the two
+          stock levels moved by ∓5. Then attempt to ship more than is available and confirm
+          <code>InsufficientStock</code> is raised <em>and</em> that no <code>movements</code> row was written —
+          the rollback did its job.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Reporting queries: aggregate in SQL, shape in Python</h2>
+      </div>
+
+      <p>
+        The rule for the rest of this project: <strong>let the database aggregate.</strong> Pulling 400,000 rows
+        into Python to sum them is the single most common performance mistake in student projects — and the fix
+        costs nothing, because SQL has had <code>SUM</code> and <code>GROUP BY</code> for decades.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — stockroom/reports.py</span>
+        <pre><code>"""Read-only analytics: one query per report, dataclasses out."""
+
+import sqlite3
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class StockRow:
+    sku: str
+    name: str
+    warehouse: str
+    quantity: int
+    value_cents: int
+    needs_reorder: bool
+
+
+@dataclass(frozen=True)
+class WarehouseSummary:
+    warehouse: str
+    products: int
+    units: int
+    value_cents: int
+    below_reorder: int
+
+
+def stock_by_warehouse(conn: sqlite3.Connection, warehouse_code: str) -&gt; list[StockRow]:
+    """Everything on the shelves of one warehouse, with stock value and reorder flag."""
+    rows = conn.execute(
+        """
+        SELECT p.sku,
+               p.name,
+               w.code              AS warehouse,
+               s.quantity,
+               s.quantity * p.unit_price_cents AS value_cents,
+               s.quantity &lt;= p.reorder_level  AS needs_reorder
+        FROM stock_levels s
+        JOIN products p   ON p.product_id = s.product_id
+        JOIN warehouses w ON w.warehouse_id = s.warehouse_id
+        WHERE w.code = ? AND p.active = 1
+        ORDER BY (s.quantity &lt;= p.reorder_level) DESC, p.name
+        """,
+        (warehouse_code,),
+    ).fetchall()
+
+    return [StockRow(**dict(row)) for row in rows]
+
+
+def warehouse_summary(conn: sqlite3.Connection) -&gt; list[WarehouseSummary]:
+    """One row per warehouse. Note the FILTER-free CASE: portable across SQLite versions."""
+    rows = conn.execute(
+        """
+        SELECT w.code AS warehouse,
+               count(*) FILTER (WHERE s.quantity &gt; 0)             AS products,
+               coalesce(sum(s.quantity), 0)                       AS units,
+               coalesce(sum(s.quantity * p.unit_price_cents), 0)  AS value_cents,
+               sum(CASE WHEN s.quantity &lt;= p.reorder_level THEN 1 ELSE 0 END) AS below_reorder
+        FROM warehouses w
+        LEFT JOIN stock_levels s ON s.warehouse_id = w.warehouse_id
+        LEFT JOIN products p     ON p.product_id = s.product_id AND p.active = 1
+        GROUP BY w.code
+        ORDER BY value_cents DESC
+        """
+    ).fetchall()
+    return [WarehouseSummary(**dict(row)) for row in rows]
+
+
+def movement_trend(conn: sqlite3.Connection, days: int = 14) -&gt; list[dict]:
+    """Daily in/out totals, including days with no movement.
+
+    A recursive CTE generates the calendar so quiet days appear as zero instead
+    of vanishing — the chart must not silently compress a gap.
+    """
+    rows = conn.execute(
+        """
+        WITH RECURSIVE calendar(day) AS (
+            SELECT date('now', ?)
+            UNION ALL
+            SELECT date(day, '+1 day') FROM calendar WHERE day &lt; date('now')
+        )
+        SELECT c.day,
+               coalesce(sum(CASE WHEN m.delta &gt; 0 THEN m.delta END), 0) AS units_in,
+               coalesce(sum(CASE WHEN m.delta &lt; 0 THEN -m.delta END), 0) AS units_out,
+               count(m.movement_id) AS movements
+        FROM calendar c
+        LEFT JOIN movements m ON date(m.created_at) = c.day
+        GROUP BY c.day
+        ORDER BY c.day
+        """,
+        (f"-{days - 1} days",),
+    ).fetchall()
+    return [dict(row) for row in rows]</code></pre>
+      </div>
+
+      <p>
+        <code>FILTER (WHERE …)</code> is standard SQL and SQLite supports it, but if you want the code to run on
+        MySQL too, the <code>CASE WHEN … THEN 1 ELSE 0 END</code> form is the portable one. Knowing both, and
+        knowing why you chose one, is the point.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>movement_trend(conn, 14)</code> returns exactly 14 rows, including at
+          least one with <code>units_in = 0</code>. Sum of <code>units_out</code> across those rows should be close
+          to (but not necessarily equal to) the seeded shipments — the window starts today, so older movements
+          drop off.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — A JSON API with one connection per request</h2>
+      </div>
+
+      <p>
+        Flask is thin on purpose: the interesting code is the data layer, and the API is a boundary that must
+        translate exceptions into status codes. Three details matter — a connection opened and closed per request,
+        an error handler that maps domain errors to 4xx, and validation before touching SQL.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — stockroom/api.py</span>
+        <pre><code>"""JSON API over the repository. No SQL in this file."""
+
+from flask import Flask, g, jsonify, request
+
+from .db import connect
+from .repository import InsufficientStock, get_stock, receive_stock, ship_stock, transfer_stock
+from .reports import stock_by_warehouse, warehouse_summary
+
+
+def create_app(db_path: str = "stockroom.db") -&gt; Flask:
+    app = Flask(__name__)
+    app.config["DB_PATH"] = db_path
+
+    def db():
+        """One connection per request, closed by teardown. Never share across threads."""
+        if "db" not in g:
+            g.db = connect(app.config["DB_PATH"])
+        return g.db
+
+    @app.teardown_appcontext
+    def close_db(_exception=None):
+        conn = g.pop("db", None)
+        if conn is not None:
+            conn.close()
+
+    @app.errorhandler(InsufficientStock)
+    def handle_insufficient(exc):
+        return jsonify(error="insufficient_stock",
+                       message=str(exc),
+                       available=exc.available,
+                       requested=exc.requested), 409
+
+    @app.errorhandler(ValueError)
+    def handle_bad_request(exc):
+        return jsonify(error="bad_request", message=str(exc)), 400
+
+    @app.get("/api/health")
+    def health():
+        return jsonify(ok=True, products=db().execute(
+            "SELECT count(*) FROM products").fetchone()[0])
+
+    @app.get("/api/warehouses")
+    def warehouses():
+        return jsonify([summary.__dict__ for summary in warehouse_summary(db())])
+
+    @app.get("/api/warehouses/&lt;code&gt;/stock")
+    def warehouse_stock(code: str):
+        rows = stock_by_warehouse(db(), code.upper())
+        if not rows:
+            return jsonify(error="not_found", message=f"no stock for warehouse {code}"), 404
+        return jsonify([row.__dict__ for row in rows])
+
+    @app.get("/api/stock/&lt;int:product_id&gt;/&lt;int:warehouse_id&gt;")
+    def stock(product_id: int, warehouse_id: int):
+        return jsonify(product_id=product_id, warehouse_id=warehouse_id,
+                       quantity=get_stock(db(), product_id, warehouse_id))
+
+    @app.post("/api/movements")
+    def create_movement():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="bad_request", message="expected a JSON object"), 400
+
+        try:
+            product_id = int(payload["product_id"])
+            warehouse_id = int(payload["warehouse_id"])
+            quantity = int(payload["quantity"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify(error="bad_request",
+                           message="product_id, warehouse_id and quantity are required integers"), 400
+
+        kind = payload.get("kind", "receive")
+        reference = payload.get("reference")
+
+        if kind == "receive":
+            level = receive_stock(db(), product_id, warehouse_id, quantity, reference)
+            return jsonify(status="received", quantity=level), 201
+        if kind == "ship":
+            level = ship_stock(db(), product_id, warehouse_id, quantity, reference)
+            return jsonify(status="shipped", quantity=level), 201
+        if kind == "transfer":
+            target = payload.get("to_warehouse_id")
+            if not isinstance(target, int):
+                raise ValueError("transfer needs an integer to_warehouse_id")
+            remaining, arrived = transfer_stock(db(), product_id, warehouse_id, target,
+                                                quantity, reference)
+            return jsonify(status="transferred", from_quantity=remaining,
+                           to_quantity=arrived), 201
+
+        raise ValueError(f"unknown movement kind: {kind!r}")
+
+    return app</code></pre>
+      </div>
+
+      <p>And the two-line runner:</p>
+
+      <div class="code">
+        <span class="code-lang">python — run.py</span>
+        <pre><code>from stockroom.api import create_app
+from stockroom.seed import seed
+
+seed()                                  # idempotent: INSERT OR IGNORE inside
+app = create_app()
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python run.py</code>, then in a second terminal:
+          <code>curl localhost:5000/api/warehouses</code> returns three warehouses;
+          <code>curl -X POST localhost:5000/api/movements -H 'Content-Type: application/json' -d '{"product_id":1,"warehouse_id":1,"quantity":5}'</code>
+          returns 201; the same call with <code>quantity</code> far larger than stock returns 409 with
+          <code>available</code> in the body.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Find and fix the N+1 query, with numbers</h2>
+      </div>
+
+      <p>
+        Here is the version almost everyone writes first: fetch the products, then loop and ask the database for
+        each one's stock. It is correct and it is slow, because the number of queries grows with the number of
+        products. Count them, then rewrite it as a single join, and let the counts make the argument.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — the N+1 pattern and its replacement</span>
+        <pre><code>import time
+
+from stockroom.db import init_db
+
+
+def stock_slow(conn, warehouse_id: int) -&gt; list[tuple[str, int]]:
+    """N+1: one query for the list, then one more for every product. Do not ship this."""
+    products = conn.execute(
+        "SELECT product_id, sku FROM products WHERE active = 1").fetchall()
+    out = []
+    for product in products:
+        row = conn.execute(
+            "SELECT quantity FROM stock_levels WHERE product_id = ? AND warehouse_id = ?",
+            (product["product_id"], warehouse_id),
+        ).fetchone()
+        out.append((product["sku"], row["quantity"] if row else 0))
+    return out
+
+
+def stock_fast(conn, warehouse_id: int) -&gt; list[tuple[str, int]]:
+    """One query. The database does the join; the network/FFI boundary is crossed once."""
+    return [
+        (row["sku"], row["quantity"])
+        for row in conn.execute(
+            """
+            SELECT p.sku, coalesce(s.quantity, 0) AS quantity
+            FROM products p
+            LEFT JOIN stock_levels s
+                   ON s.product_id = p.product_id AND s.warehouse_id = ?
+            WHERE p.active = 1
+            ORDER BY p.sku
+            """,
+            (warehouse_id,),
+        )
+    ]
+
+
+def count_queries(conn, func, *args) -&gt; tuple[int, float]:
+    """Count statements executed by a function using the connection trace hook."""
+    counter = {"n": 0}
+
+    def tracer(statement):
+        if not statement.startswith("--"):
+            counter["n"] += 1
+
+    conn.set_trace_callback(tracer)
+    started = time.perf_counter()
+    func(conn, *args)
+    elapsed = time.perf_counter() - started
+    conn.set_trace_callback(None)
+    return counter["n"], round(elapsed * 1000, 2)
+
+
+if __name__ == "__main__":
+    conn = init_db()
+    slow_queries, slow_ms = count_queries(conn, stock_slow, 1)
+    fast_queries, fast_ms = count_queries(conn, stock_fast, 1)
+    print(f"N+1   : {slow_queries} queries, {slow_ms} ms")
+    print(f"joined: {fast_queries} queries, {fast_ms} ms")
+    print(f"results identical: {stock_slow(conn, 1) == stock_fast(conn, 1)}")</code></pre>
+      </div>
+
+      <p>
+        With 10 products on a local SQLite file you will see roughly 11 queries versus 1, and the millisecond
+        difference will be small — which is exactly why you should also state the <em>growth</em>: the N+1 version
+        is O(n) statements, the join is O(1). Put both numbers <em>and</em> the complexity argument in the report.
+        Claiming a speedup without a measurement is a guess; measuring without explaining the shape is trivia.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The script prints <code>results identical: True</code>, the N+1 version
+          counts one query per product plus one, and the joined version counts exactly 1. If the two result lists
+          differ, one of them is dropping products with no stock row.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Tests with a database per test, not a mock</h2>
+      </div>
+
+      <p>
+        Mocking a database tests that your mock was called, not that your SQL is right. Use a real SQLite database
+        in a temp directory: it is fast, disposable, and it exercises the constraints you wrote. The fixture
+        creates the schema per test, so no test can be polluted by another.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/conftest.py</span>
+        <pre><code>import pytest
+
+from stockroom.db import init_db, transaction
+
+
+@pytest.fixture
+def conn(tmp_path):
+    """A fresh, empty database with the real schema for every test."""
+    connection = init_db(tmp_path / "test.db")
+    yield connection
+    connection.close()
+
+
+@pytest.fixture
+def seeded(conn):
+    """Two warehouses and one product with 10 units in warehouse 1."""
+    with transaction(conn):
+        conn.execute("INSERT INTO products (sku, name, unit_price_cents, reorder_level)"
+                     " VALUES ('W-1', 'Widget', 500, 2)")
+        conn.execute("INSERT INTO warehouses (code, city) VALUES ('A', 'Alpha'), ('B', 'Beta')")
+        conn.execute("INSERT INTO stock_levels (product_id, warehouse_id, quantity)"
+                     " VALUES (1, 1, 10), (1, 2, 0)")
+        conn.execute("INSERT INTO movements (product_id, warehouse_id, delta, reason)"
+                     " VALUES (1, 1, 10, 'receive')")
+    return conn</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_repository.py</span>
+        <pre><code>import pytest
+
+from stockroom.repository import (
+    InsufficientStock, get_stock, receive_stock, ship_stock, transfer_stock,
+)
+
+
+def test_receive_increases_stock_and_writes_ledger(seeded):
+    level = receive_stock(seeded, 1, 1, 5, "PO-9")
+    assert level == 15
+    assert get_stock(seeded, 1, 1) == 15
+    row = seeded.execute(
+        "SELECT delta, reason, reference FROM movements ORDER BY movement_id DESC LIMIT 1"
+    ).fetchone()
+    assert (row["delta"], row["reason"], row["reference"]) == (5, "receive", "PO-9")
+
+
+def test_ship_more_than_available_raises_and_changes_nothing(seeded):
+    before = seeded.execute("SELECT count(*) FROM movements").fetchone()[0]
+    with pytest.raises(InsufficientStock):
+        ship_stock(seeded, 1, 1, 11)
+    assert get_stock(seeded, 1, 1) == 10
+    assert seeded.execute("SELECT count(*) FROM movements").fetchone()[0] == before
+
+
+def test_transfer_writes_two_legs_and_conserves_units(seeded):
+    remaining, arrived = transfer_stock(seeded, 1, 1, 2, 4, "TR-1")
+    assert (remaining, arrived) == (6, 4)
+    total = seeded.execute(
+        "SELECT sum(quantity) FROM stock_levels WHERE product_id = 1").fetchone()[0]
+    assert total == 10
+
+
+def test_failed_transfer_rolls_back_the_first_leg(seeded):
+    with pytest.raises(InsufficientStock):
+        transfer_stock(seeded, 1, 1, 2, 99)
+    assert get_stock(seeded, 1, 1) == 10
+    assert get_stock(seeded, 1, 2) == 0
+
+
+def test_database_rejects_negative_quantity_directly(seeded):
+    # Defends the invariant even if application code is bypassed.
+    with pytest.raises(Exception):
+        seeded.execute("UPDATE stock_levels SET quantity = -1 WHERE product_id = 1")
+
+
+def test_foreign_keys_are_enforced(seeded):
+    with pytest.raises(Exception):
+        seeded.execute("INSERT INTO movements (product_id, warehouse_id, delta, reason)"
+                       " VALUES (999, 1, 1, 'receive')")</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_api.py</span>
+        <pre><code>import pytest
+
+from stockroom.api import create_app
+
+
+@pytest.fixture
+def client(tmp_path, seeded):
+    app = create_app(str(tmp_path / "test.db"))
+    app.config.update(TESTING=True)
+    with app.test_client() as test_client:
+        yield test_client
+
+
+def test_warehouse_stock_returns_json(client):
+    response = client.get("/api/warehouses/A/stock")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body[0]["sku"] == "W-1" and body[0]["quantity"] == 10
+
+
+def test_missing_quantity_is_a_400(client):
+    response = client.post("/api/movements", json={"product_id": 1, "warehouse_id": 1})
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "bad_request"
+
+
+def test_overshipping_is_a_409(client):
+    response = client.post("/api/movements",
+                           json={"kind": "ship", "product_id": 1,
+                                 "warehouse_id": 1, "quantity": 50})
+    assert response.status_code == 409
+    assert response.get_json()["available"] == 10</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>The rollback test is the important one.</strong> <code>test_failed_transfer_rolls_back_the_first_leg</code>
+          asserts that the <em>first</em> leg of a failed transfer was undone. Without it, you have a test suite that
+          passes while the database silently loses stock — the exact bug this project exists to prevent.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m pytest -q</code> passes. Delete the <code>ROLLBACK</code>
+          line from <code>db.transaction</code> and confirm the rollback test fails. Restore it.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — Make it fast where it matters, then document the trade-offs</h2>
+      </div>
+
+      <p>
+        Indexes for the queries you actually run, batching for bulk writes, and a short README section that states
+        what you chose and what it cost. Three measured changes are worth more than ten speculative ones.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — benchmark bulk inserts: one by one vs executemany</span>
+        <pre><code>import time
+
+from stockroom.db import init_db, transaction
+
+ROWS = [(1, 10, "receive", None)] * 20_000
+
+
+def insert_loop(conn):
+    with transaction(conn):
+        for product_id, delta, reason, ref in ROWS:
+            conn.execute(
+                "INSERT INTO movements (product_id, warehouse_id, delta, reason, reference)"
+                " VALUES (?, 1, ?, ?, ?)", (product_id, delta, reason, ref))
+
+
+def insert_batch(conn):
+    with transaction(conn):
+        conn.executemany(
+            "INSERT INTO movements (product_id, warehouse_id, delta, reason, reference)"
+            " VALUES (?, 1, ?, ?, ?)", ROWS)
+
+
+for label, func in (("loop", insert_loop), ("executemany", insert_batch)):
+    conn = init_db(f"/tmp/bench_{label}.db")
+    started = time.perf_counter()
+    func(conn)
+    print(f"{label:<12} {time.perf_counter() - started:.3f}s")
+    conn.close()</code></pre>
+      </div>
+
+      <p>
+        The <code>executemany</code> version wins because the statement is parsed once and the rows are streamed —
+        and because both versions are wrapped in a single transaction, neither pays a commit per row. Remove the
+        transaction from the loop version and the gap becomes enormous: that is the real lesson, and it is worth
+        putting in your report as a three-line experiment.
+      </p>
+
+      <h3>What to write down</h3>
+      <table>
+        <thead><tr><th>Decision</th><th>Why</th><th>Cost you accepted</th></tr></thead>
+        <tbody>
+          <tr><td>Cache <code>quantity</code> in <code>stock_levels</code></td><td>Reads are frequent; summing the ledger every time is O(history).</td><td>Two writes per movement instead of one; requires the ledger+update to stay in one transaction.</td></tr>
+          <tr><td>SQLite instead of PostgreSQL</td><td>Zero setup for a marker; perfect for a single-process demo.</td><td>One writer at a time; no concurrent write scaling, no row-level locking.</td></tr>
+          <tr><td><code>BEGIN IMMEDIATE</code></td><td>Takes the write lock up front, so contention fails fast and retries cleanly.</td><td>Writers serialise; long transactions block other writers.</td></tr>
+          <tr><td>Aggregate in SQL</td><td>One round trip, less memory, uses indexes.</td><td>Report logic lives in SQL strings rather than Python — needs the tests from step 7.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> You have a printed before/after for <code>executemany</code> and for the N+1
+          fix, the full test suite is green, and the README has a table like the one above with your own numbers in
+          it.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>Optimistic locking.</strong> Add a <code>version</code> column to <code>stock_levels</code> and
+          reject concurrent updates with a 409 — then write the test that proves two writers cannot both win.</li>
+        <li><strong>Ledger rebuild.</strong> A command that recomputes <code>stock_levels</code> from
+          <code>movements</code> and reports any disagreement. Run it in CI as an invariant check.</li>
+        <li><strong>Swap the engine.</strong> Port the repository to PostgreSQL with <code>psycopg</code> behind an
+          interface. The test suite should pass unchanged apart from the fixture — that is the real test of your
+          design.</li>
+        <li><strong>Pagination and cursors.</strong> Add <code>?limit=&amp;cursor=</code> to the stock endpoint and
+          explain why offset pagination degrades on large tables.</li>
+        <li><strong>Report export.</strong> Add <code>GET /api/reports/stock.csv</code> streaming rows with a
+          generator, so memory stays flat for 100k products. Measure the memory.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>SQL correctness</td><td>25%</td><td>Joins, aggregates and the ledger invariant are right; every statement is parameterised.</td></tr>
+          <tr><td>Transaction safety</td><td>25%</td><td>Multi-step actions are atomic; rollback is tested; the guard lives in the UPDATE, not only in Python.</td></tr>
+          <tr><td>Design</td><td>20%</td><td>SQL confined to the repository; reports return typed records; API has no SQL and maps exceptions to status codes.</td></tr>
+          <tr><td>Performance</td><td>15%</td><td>N+1 removed and counted; batching measured; indexes justified by the queries they serve.</td></tr>
+          <tr><td>Testing</td><td>15%</td><td>Real database per test, rollback and constraint tests present, API behaviours covered.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Leaving <code>PRAGMA foreign_keys = ON</code> out of some connections.
+          It is per connection, not per database — so a script that opens its own connection silently ignores every
+          foreign key you carefully declared.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="sql.html">
+        <span class="dir">Previous walkthrough</span>
+        ← SQL Capstone
+      </a>
+      <a class="next" href="django.html">
+        <span class="dir">Next walkthrough</span>
+        Django Capstone →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Python + SQL Capstone.</span>
+  <span>Python · sqlite3 · Flask · pytest</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

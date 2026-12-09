@@ -1,0 +1,1056 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSA Capstone 2 — Cachewright: an LRU/LFU cache engine walkthrough</title>
+<meta name="description" content="A data structures and algorithms capstone: build an O(1) LRU cache from a hash map and a doubly linked list, add TTL expiry and LFU eviction, then benchmark it against the standard library.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="dsa-cache">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span><a href="dsa.html">Data Structures</a><span>/</span>Cachewright
+    </div>
+
+    <nav class="series" aria-label="Data structures and algorithms series">
+      <span class="series-label">DSA series</span>
+      <a href="dsa.html">CampusNav · graphs</a>
+      <a href="dsa-cache.html" aria-current="page">Cachewright · caches</a>
+      <a href="dsa-scheduling.html">Tempo · scheduling</a>
+      <a href="dsa-ranges.html">Gridwatch · range queries</a>
+    </nav>
+
+    <p class="tag advanced">8 steps · Advanced</p>
+    <h1>Cachewright: an LRU/LFU cache engine</h1>
+    <p class="lede">
+      A cache is the smallest system where data structure choice is visible in the requirements: lookup must be
+      constant time, eviction must be constant time, and recency must be tracked without scanning anything. You
+      will build that from a hash map and a doubly linked list, extend it with TTL expiry and an LFU policy, and
+      then measure it against <code>functools.lru_cache</code> and an <code>OrderedDict</code> shortcut.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Cache library + trace simulator + benchmark</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+ standard library only</span></li>
+      <li><span class="label">Time</span><span class="value">16–22 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">Hash maps, linked lists, Big-O, pytest basics</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">The system</h2>
+    <div class="tree" aria-label="Cache design">
+cachewright/
+├── cache/
+│   ├── lru.py          hash map + doubly linked list, O(1) get/put
+│   ├── ttl.py          expiry layered on top of LRU
+│   ├── lfu.py          frequency buckets + min-frequency pointer
+│   └── stats.py        hits, misses, evictions
+├── simulate.py         replay an access trace, print hit ratios
+├── bench.py            ops/sec and hit-ratio comparison
+└── tests/
+    ├── test_lru.py
+    ├── test_ttl.py
+    └── test_lfu.py
+
+The requirement that drives every decision:
+  get(key) and put(key, value) must be O(1) in the average case.
+  That rules out "scan for the oldest entry" and forces two structures
+  to be kept in sync: a dict for lookup, a list for ordering.
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Write the contract and the complexity budget</h2>
+      </div>
+
+      <p>
+        Before code, state what the cache promises. Every later design argument refers back to this list, and an
+        examiner will ask you to justify a line of code against one of these bullets.
+      </p>
+
+      <div class="note">
+        <p><strong>Contract.</strong> <code>get(key)</code> returns the value or a <code>MISS</code> sentinel;
+          <code>put(key, value)</code> inserts or updates. Capacity is fixed at construction. When full, the least
+          recently <em>used</em> entry is evicted — where "used" means read or written. Both operations are O(1)
+          average. The cache never exceeds capacity, never returns an evicted key, and <code>len(cache)</code> is
+          always the number of live entries.</p>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>mkdir cachewright &amp;&amp; cd cachewright
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install pytest
+mkdir -p cache tests</code></pre>
+      </div>
+
+      <p>
+        One more decision that belongs here rather than in code: a miss must be distinguishable from a cached
+        <code>None</code>. Use a module-level sentinel object, not <code>None</code>, and not a boolean returned
+        alongside the value.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> You can state the contract in three sentences without notes, and you have
+          written down the target: 1,000,000 mixed operations in under two seconds on a laptop (you will measure it
+          properly in step 7).</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Prove to yourself why a dict alone is not a cache</h2>
+      </div>
+
+      <p>
+        Start with the obvious implementation and break it. A dict has O(1) lookup, so the naive cache is a dict
+        with a size check — and the moment it is full, something must be removed. Python dicts preserve insertion
+        order, which tempts people into <code>next(iter(self._data))</code> to find the oldest key: that is O(1) in
+        isolation, but it tracks <em>insertion</em> order, not <em>use</em> order, so it is an FIFO cache and it
+        throws away exactly the entries that are working.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — the baseline that fails the contract</span>
+        <pre><code>MISS = object()          # module-level sentinel: a cached None is a real hit
+
+
+class FifoCache:
+    """Insertion-order eviction. Kept only to demonstrate the failure mode."""
+
+    def __init__(self, capacity: int) -&gt; None:
+        if capacity &lt;= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._data: dict[str, object] = {}
+
+    def get(self, key: str):
+        return self._data.get(key, MISS)
+
+    def put(self, key: str, value) -&gt; None:
+        if key not in self._data and len(self._data) &gt;= self.capacity:
+            oldest = next(iter(self._data))      # insertion order, not recency
+            del self._data[oldest]
+        self._data[key] = value</code></pre>
+      </div>
+
+      <p>
+        Write the demonstration as a test so the failure is recorded, not just observed:
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_baseline.py</span>
+        <pre><code>from cache.lru import MISS
+from cache.baseline import FifoCache
+
+
+def test_fifo_evicts_the_hot_key_because_it_was_inserted_first():
+    cache = FifoCache(capacity=2)
+    cache.put("hot", 1)          # inserted first...
+    cache.put("cold", 2)
+    for _ in range(100):
+        assert cache.get("hot") == 1      # ...but read constantly
+    cache.put("new", 3)
+
+    # A real LRU keeps "hot"; FIFO evicts it.
+    assert cache.get("hot") is MISS</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Why this step matters.</strong> "I used a dict" is the most common answer in a DSA viva and it is
+          wrong for the same reason every time: a dict has no notion of use. You need a second structure whose whole
+          job is order, and the hard part is keeping the two in sync in O(1).</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The FIFO test passes, which means the bug is reproduced. Keep the file —
+          step 7 compares policies on the same trace, and this class is the third data point.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Hash map plus doubly linked list, with sentinel nodes</h2>
+      </div>
+
+      <p>
+        The design is two views of the same entries. The dict maps a key to a node, giving O(1) lookup. The list
+        orders nodes from most to least recently used, giving O(1) removal and O(1) insertion at the front —
+        <strong>because we hold a pointer to the node</strong>, not an index. A singly linked list cannot do this:
+        removing a node requires its predecessor, and finding that is O(n).
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — cache/lru.py</span>
+        <pre><code>"""An O(1) LRU cache: dict for lookup, doubly linked list for recency."""
+
+from __future__ import annotations
+
+MISS = object()
+
+
+class Node:
+    """One entry. `prev` and `next` make removal O(1) given the node itself."""
+
+    __slots__ = ("key", "value", "prev", "next")
+
+    def __init__(self, key: str | None = None, value=None) -&gt; None:
+        self.key = key
+        self.value = value
+        self.prev: Node | None = None
+        self.next: Node | None = None
+
+
+class LRUCache:
+    """Fixed-capacity cache that evicts the least recently used entry.
+
+    Two sentinel nodes bracket the list, so every insert and remove has a
+    predecessor and a successor. That removes all the `if node.prev is None`
+    special cases, which is where most hand-written linked lists break.
+    """
+
+    def __init__(self, capacity: int) -&gt; None:
+        if capacity &lt;= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._map: dict[str, Node] = {}
+        self._head = Node()                  # head.next is the most recent
+        self._tail = Node()                  # tail.prev is the least recent
+        self._head.next = self._tail
+        self._tail.prev = self._head
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    # ---------------------------------------------------------- list wiring
+
+    def _unlink(self, node: Node) -&gt; None:
+        """Detach a node. O(1) because we already have the node."""
+        assert node.prev is not None and node.next is not None
+        node.prev.next = node.next
+        node.next.prev = node.prev
+        node.prev = node.next = None
+
+    def _push_front(self, node: Node) -&gt; None:
+        """Insert a detached node right after the head sentinel."""
+        node.prev = self._head
+        node.next = self._head.next
+        assert self._head.next is not None
+        self._head.next.prev = node
+        self._head.next = node
+
+    # ---------------------------------------------------------- public API
+
+    def get(self, key: str):
+        """Return the value and mark the entry as most recently used."""
+        node = self._map.get(key)
+        if node is None:
+            self.misses += 1
+            return MISS
+        self.hits += 1
+        self._unlink(node)
+        self._push_front(node)
+        return node.value
+
+    def put(self, key: str, value) -&gt; None:
+        """Insert or update. Updates also refresh recency."""
+        node = self._map.get(key)
+
+        if node is not None:
+            node.value = value
+            self._unlink(node)
+            self._push_front(node)
+            return
+
+        if len(self._map) &gt;= self.capacity:
+            victim = self._tail.prev
+            assert victim is not None and victim is not self._head
+            self._unlink(victim)
+            del self._map[victim.key]
+            self.evictions += 1
+
+        node = Node(key, value)
+        self._map[key] = node
+        self._push_front(node)
+
+    def __len__(self) -&gt; int:
+        return len(self._map)
+
+    def __contains__(self, key: str) -&gt; bool:
+        return key in self._map
+
+    def keys_in_order(self) -&gt; list[str]:
+        """Most recently used first. Used by tests and the simulator."""
+        out: list[str] = []
+        node = self._head.next
+        while node is not None and node is not self._tail:
+            out.append(node.key)          # type: ignore[arg-type]
+            node = node.next
+        return out</code></pre>
+      </div>
+
+      <p>
+        Three details carry the asymptotics. The dict stores nodes, not values, so a hit can unlink the exact node
+        without searching. The sentinels mean <code>_unlink</code> never needs a null check, so there is no branch
+        that could be O(n) by accident. And every mutation goes through exactly two operations — unlink, push front —
+        which is the invariant that keeps the list and the dict consistent.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>LRUCache(2)</code>, put <code>a</code>, put <code>b</code>, get
+          <code>a</code>, put <code>c</code> ⇒ <code>keys_in_order()</code> is <code>["c", "a"]</code> and
+          <code>"b" not in cache</code>. <code>len(cache)</code> never exceeds 2 after any sequence of calls.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Tests that pin down the eviction order</h2>
+      </div>
+
+      <p>
+        The order is the algorithm. If a test only checks that a value comes back, it will pass for a FIFO cache
+        too. Assert <code>keys_in_order()</code>, and assert the invariant that capacity is never exceeded, on
+        every step of a randomised sequence.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_lru.py</span>
+        <pre><code>import random
+
+import pytest
+
+from cache.lru import MISS, LRUCache
+
+
+def test_evicts_least_recently_used():
+    cache = LRUCache(2)
+    cache.put("a", 1)
+    cache.put("b", 2)
+    assert cache.get("a") == 1          # "a" becomes most recent
+    cache.put("c", 3)                    # evicts "b"
+    assert cache.get("b") is MISS
+    assert cache.get("a") == 1
+    assert cache.get("c") == 3
+
+
+def test_update_refreshes_recency_and_value():
+    cache = LRUCache(2)
+    cache.put("a", 1)
+    cache.put("b", 2)
+    cache.put("a", 10)                   # update, not insert
+    cache.put("c", 3)                    # evicts "b"
+    assert cache.get("a") == 10
+    assert cache.get("b") is MISS
+    assert cache.evictions == 1
+
+
+def test_capacity_one_keeps_only_the_last_key():
+    cache = LRUCache(1)
+    cache.put("a", 1)
+    cache.put("b", 2)
+    assert cache.get("a") is MISS
+    assert cache.get("b") == 2
+    assert len(cache) == 1
+
+
+def test_cached_none_is_a_hit_not_a_miss():
+    cache = LRUCache(1)
+    cache.put("none-key", None)
+    assert cache.get("none-key") is None
+    assert cache.misses == 0
+
+
+def test_zero_capacity_is_rejected():
+    with pytest.raises(ValueError):
+        LRUCache(0)
+
+
+def test_capacity_never_exceeded_under_random_operations():
+    rng = random.Random(42)
+    cache = LRUCache(5)
+    for _ in range(2_000):
+        key = f"k{rng.randint(0, 20)}"
+        if rng.random() &lt; 0.6:
+            cache.put(key, key.upper())
+        else:
+            cache.get(key)
+        assert len(cache) &lt;= 5
+        assert len(set(cache.keys_in_order())) == len(cache)
+
+
+def test_eviction_order_matches_a_reference_model():
+    """The list order must equal recency order computed by a naive model."""
+    rng = random.Random(7)
+    cache = LRUCache(4)
+    reference: list[str] = []            # most recent first
+
+    for _ in range(500):
+        key = f"k{rng.randint(0, 8)}"
+        if key in reference:
+            reference.remove(key)
+        cache.put(key, key)
+        reference.insert(0, key)
+        if len(reference) &gt; 4:
+            evicted = reference.pop()
+            assert evicted not in cache
+        assert cache.keys_in_order() == reference</code></pre>
+      </div>
+
+      <p>
+        That last test is differential testing: the implementation is compared against a deliberately slow model
+        that is obviously correct. It catches recency bugs that hand-written cases miss, and it generalises — you
+        will use the same idea for a segment tree in the Gridwatch project.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>pytest -q</code> passes. Then swap <code>_push_front</code> and
+          <code>_unlink</code> in <code>put</code>'s update branch (push first, unlink second) and confirm the
+          differential test fails. Restore it.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — TTL expiry without a timer thread</h2>
+      </div>
+
+      <p>
+        A TTL cache must return a miss for expired entries. The tempting design is a background thread that sweeps
+        the map; it is also the design that introduces locks, races, and a test suite that fails intermittently.
+        Start with <strong>lazy expiry</strong>: store an expiry timestamp on the node and check it on read.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — cache/ttl.py</span>
+        <pre><code>"""Expiry layered on top of LRU. Lazy eviction: no timers, no threads."""
+
+import time
+from collections.abc import Callable
+
+from .lru import MISS, LRUCache, Node
+
+
+class TTLCache(LRUCache):
+    """LRU with a per-entry time-to-live.
+
+    `clock` is injectable so tests can advance time without sleeping. This is the
+    single most useful design decision in the file: a cache you cannot test
+    deterministically is a cache you cannot trust.
+    """
+
+    def __init__(self, capacity: int, ttl_seconds: float,
+                 clock: Callable[[], float] = time.monotonic) -&gt; None:
+        if ttl_seconds &lt;= 0:
+            raise ValueError("ttl must be positive")
+        super().__init__(capacity)
+        self.ttl = ttl_seconds
+        self._clock = clock
+        self._expires: dict[str, float] = {}
+        self.expired = 0
+
+    def _is_expired(self, key: str) -&gt; bool:
+        deadline = self._expires.get(key)
+        return deadline is not None and self._clock() &gt;= deadline
+
+    def get(self, key: str):
+        if key in self._map and self._is_expired(key):
+            self._discard(key)
+            self.expired += 1
+            self.misses += 1
+            return MISS
+        return super().get(key)
+
+    def put(self, key: str, value) -&gt; None:
+        super().put(key, value)
+        self._expires[key] = self._clock() + self.ttl
+
+    def _discard(self, key: str) -&gt; None:
+        """Remove without counting as a policy eviction."""
+        node = self._map.pop(key, None)
+        if node is not None:
+            self._unlink(node)
+        self._expires.pop(key, None)
+
+    def sweep(self) -&gt; int:
+        """Optional active pass: drop everything already expired. O(n), call it rarely."""
+        now = self._clock()
+        stale = [key for key, deadline in self._expires.items() if deadline &lt;= now]
+        for key in stale:
+            self._discard(key)
+        self.expired += len(stale)
+        return len(stale)</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>The trade-off, stated properly.</strong> Lazy expiry is O(1) per operation but keeps dead entries
+          in memory until they are read. Active sweeping frees memory sooner but costs O(n) per sweep and must be
+          scheduled. A correct answer names both and says why lazy wins for a cache that is read constantly — which
+          is the case you are building for. Note also the bug this design accepts: an expired entry still occupies
+          capacity until contacted, so a workload of unique cold keys can evict live entries prematurely.</p>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_ttl.py</span>
+        <pre><code>from cache.lru import MISS
+from cache.ttl import TTLCache
+
+
+class FakeClock:
+    def __init__(self) -&gt; None:
+        self.now = 1000.0
+
+    def __call__(self) -&gt; float:
+        return self.now
+
+    def advance(self, seconds: float) -&gt; None:
+        self.now += seconds
+
+
+def test_entry_expires_after_ttl():
+    clock = FakeClock()
+    cache = TTLCache(4, ttl_seconds=30, clock=clock)
+
+    cache.put("session", "abc")
+    clock.advance(29)
+    assert cache.get("session") == "abc"
+
+    clock.advance(2)
+    assert cache.get("session") is MISS
+    assert len(cache) == 0
+    assert cache.expired == 1
+
+
+def test_put_resets_the_deadline():
+    clock = FakeClock()
+    cache = TTLCache(2, ttl_seconds=10, clock=clock)
+
+    cache.put("k", 1)
+    clock.advance(9)
+    cache.put("k", 2)                  # refreshed
+    clock.advance(9)
+    assert cache.get("k") == 2
+
+
+def test_sweep_removes_only_expired_entries():
+    clock = FakeClock()
+    cache = TTLCache(4, ttl_seconds=10, clock=clock)
+    cache.put("old", 1)
+    clock.advance(6)
+    cache.put("new", 2)
+    clock.advance(5)
+
+    assert cache.sweep() == 1
+    assert cache.get("new") == 2
+
+
+def test_expired_entry_does_not_count_as_policy_eviction():
+    clock = FakeClock()
+    cache = TTLCache(1, ttl_seconds=5, clock=clock)
+    cache.put("a", 1)
+    clock.advance(6)
+    cache.put("b", 2)                  # "a" is expired but still resident
+    assert cache.evictions &lt;= 1
+    assert cache.get("b") == 2</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All TTL tests pass with the fake clock and no <code>sleep</code> anywhere in
+          the suite. If a test needs a real sleep, the code under test is not injectable — fix the design, not the
+          test.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — LFU: frequency buckets and a minimum-frequency pointer</h2>
+      </div>
+
+      <p>
+        LRU evicts by recency, which is wrong for a workload where a small set of keys is read constantly: one
+        burst of sequential scans can flush the entire hot set. LFU evicts the <em>least frequently</em> used entry
+        instead. The O(1) trick is to group keys by frequency into buckets, each ordered by recency, and keep a
+        pointer to the lowest non-empty frequency.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — cache/lfu.py</span>
+        <pre><code>
+"""O(1) LFU cache: frequency buckets plus a min-frequency pointer.
+
+Each bucket is an OrderedDict used as a recency-ordered set: move_to_end() and
+popitem(last=False) are O(1), so ties inside a frequency are broken by LRU.
+Using OrderedDict instead of a hand-written list is a deliberate trade: same
+asymptotics, less code to get wrong, and the C implementation is faster.
+"""
+
+from collections import OrderedDict
+from collections.abc import Hashable
+
+MISS = object()
+
+
+class LFUCache:
+    def __init__(self, capacity: int) -&gt; None:
+        if capacity &lt;= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._values: dict[Hashable, object] = {}
+        self._freq: dict[Hashable, int] = {}
+        self._buckets: dict[int, OrderedDict] = {}
+        self._min_freq = 0
+        self.evictions = 0
+
+    def _bump(self, key: Hashable) -&gt; None:
+        """Move a key from bucket f to bucket f+1, keeping recency order."""
+        old = self._freq[key]
+        self._buckets[old].pop(key, None)
+        if not self._buckets[old] and self._min_freq == old:
+            self._min_freq += 1              # the old bucket is now empty
+        new = old + 1
+        self._freq[key] = new
+        self._buckets.setdefault(new, OrderedDict())[key] = None
+
+    def get(self, key: Hashable):
+        if key not in self._values:
+            return MISS
+        self._bump(key)
+        return self._values[key]
+
+    def put(self, key: Hashable, value) -&gt; None:
+        if self.capacity &lt;= 0:
+            raise ValueError("capacity must be positive")
+
+        if key in self._values:
+            self._values[key] = value
+            self._bump(key)
+            return
+
+        if len(self._values) &gt;= self.capacity:
+            bucket = self._buckets[self._min_freq]
+            victim, _ = bucket.popitem(last=False)      # least recent at min frequency
+            del self._values[victim]
+            del self._freq[victim]
+            self.evictions += 1
+
+        self._values[key] = value
+        self._freq[key] = 1
+        self._buckets.setdefault(1, OrderedDict())[key] = None
+        self._min_freq = 1
+
+    def __len__(self) -&gt; int:
+        return len(self._values)
+
+    def frequencies(self) -&gt; dict[Hashable, int]:
+        """Snapshot for tests and for the simulator's report."""
+        return dict(self._freq)</code></pre>
+      </div>
+
+      <p>
+        <code>_min_freq</code> is the whole algorithm in one variable. When the lowest bucket empties we increment
+        it, and because a key's frequency only ever rises by one, the minimum can never drop except on insert
+        (where it is reset to 1). That is why eviction needs no scan.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_lfu.py</span>
+        <pre><code>from cache.lfu import MISS, LFUCache
+
+
+def test_evicts_the_least_frequent_key():
+    cache = LFUCache(2)
+    cache.put("a", 1)
+    cache.put("b", 2)
+    cache.get("a")
+    cache.get("a")
+    cache.put("c", 3)                 # "b" has frequency 1, "a" has 3
+    assert cache.get("b") is MISS
+    assert cache.get("a") == 1
+
+
+def test_ties_are_broken_by_recency():
+    cache = LFUCache(2)
+    cache.put("a", 1)
+    cache.put("b", 2)                 # both at frequency 1; "a" is older
+    cache.put("c", 3)
+    assert cache.get("a") is MISS
+    assert cache.get("b") == 2
+
+
+def test_frequency_rises_on_update_and_read():
+    cache = LFUCache(2)
+    cache.put("k", 1)
+    cache.put("k", 2)
+    cache.get("k")
+    assert cache.frequencies()["k"] == 3
+
+
+def test_min_frequency_pointer_survives_bucket_drain():
+    cache = LFUCache(3)
+    for key in "abc":
+        cache.put(key, key)
+    cache.get("a")
+    cache.get("a")
+    cache.get("b")
+    assert cache._min_freq == 1        # "c" is still at 1
+    cache.put("d", "d")                # evicts "c"
+    assert cache.frequencies().get("c") is None
+    assert cache._min_freq == 1
+
+
+def test_capacity_is_never_exceeded():
+    cache = LFUCache(3)
+    for i in range(100):
+        cache.put(f"k{i % 10}", i)
+        assert len(cache) &lt;= 3</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All LFU tests pass. Then reason about a known weakness and write it in the
+          README: a key that was hammered yesterday and is unused today never loses frequency, so it pins a slot
+          forever. Name the fix (periodic frequency decay) without implementing it unless you take the stretch
+          goal.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Simulate a real access trace and benchmark the policies</h2>
+      </div>
+
+      <p>
+        Hit ratio is a property of the <em>workload</em>, not the cache, so you need a trace. Generate one with a
+        Zipf distribution — a realistic model of popularity where a few keys dominate — and replay it through every
+        policy. Then time raw operations separately.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — simulate.py</span>
+        <pre><code>"""Replay a synthetic access trace through each cache policy."""
+
+import random
+
+from cache.baseline import FifoCache
+from cache.lfu import LFUCache
+from cache.lru import LRUCache
+
+
+def zipf_trace(n_keys: int, length: int, skew: float = 1.2, seed: int = 11) -&gt; list[str]:
+    """Zipf-like popularity: P(rank k) proportional to 1/k^skew."""
+    rng = random.Random(seed)
+    weights = [1.0 / (rank ** skew) for rank in range(1, n_keys + 1)]
+    keys = [f"k{rank}" for rank in range(1, n_keys + 1)]
+    return rng.choices(keys, weights=weights, k=length)
+
+
+def replay(cache, trace: list[str]) -&gt; float:
+    """Feed the trace and return the hit ratio.
+
+    Exactly ONE `get` per key. Calling get twice to "check then fetch" would
+    corrupt every metric in the cache — and for LFU it would also double the
+    frequency counters, so the comparison would be measuring the harness.
+    """
+    from cache.lru import MISS
+
+    hits = 0
+    for key in trace:
+        if cache.get(key) is MISS:
+            cache.put(key, key)
+        else:
+            hits += 1
+    return hits / len(trace)
+
+
+if __name__ == "__main__":
+    trace = zipf_trace(n_keys=2_000, length=200_000)
+    print(f"trace: {len(trace)} accesses over 2,000 distinct keys\n")
+    print(f"{'capacity':&gt;9} {'FIFO':&gt;8} {'LRU':&gt;8} {'LFU':&gt;8}")
+    for capacity in (50, 100, 500, 1_000):
+        fifo = replay(FifoCache(capacity), trace)
+        lru = replay(LRUCache(capacity), trace)
+        lfu = replay(LFUCache(capacity), trace)
+        print(f"{capacity:&gt;9} {fifo:&gt;7.1%} {lru:&gt;7.1%} {lfu:&gt;7.1%}")
+</code></pre>
+      </div>
+
+      <div class="note warn">
+        <p><strong>One <code>get</code> per key, always.</strong> "Check then fetch" doubles the reads, and for LFU it
+          doubles the frequency counters too — so the comparison ends up measuring the harness rather than the cache.
+          A benchmark can be invalid without looking broken, which is why the harness needs its own tests: replay a
+          fixed trace and assert the exact hit count.</p>
+      </div>
+
+      <p>Raw operation throughput, measured separately from hit ratio:</p>
+
+      <div class="code">
+        <span class="code-lang">python — bench.py</span>
+        <pre><code>"""Operations per second for each implementation, plus the stdlib comparison."""
+
+import functools
+import timeit
+from collections import OrderedDict
+
+from cache.lfu import LFUCache
+from cache.lru import LRUCache
+
+N = 200_000
+
+
+def run_lru() -&gt; None:
+    cache = LRUCache(1_000)
+    for i in range(N):
+        key = f"k{i % 1_500}"
+        cache.get(key)
+        cache.put(key, i)
+
+
+class OrderedDictLRU:
+    """The four-line shortcut most candidates write. Same O(1), different constant."""
+
+    def __init__(self, capacity: int) -&gt; None:
+        self.capacity = capacity
+        self.data: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)
+        return self.data[key]
+
+    def put(self, key, value) -&gt; None:
+        if key in self.data:
+            self.data.move_to_end(key)
+        self.data[key] = value
+        if len(self.data) &gt; self.capacity:
+            self.data.popitem(last=False)
+
+
+@functools.lru_cache(maxsize=1_000)
+def cached_square(n: int) -&gt; int:
+    return n * n
+
+
+def measure(label: str, func, repeat: int = 3) -&gt; None:
+    best = min(timeit.repeat(func, number=1, repeat=repeat))
+    print(f"{label:&lt;18} {N / best:&gt;12,.0f} ops/sec   {best * 1000:&gt;8.1f} ms total")
+
+
+if __name__ == "__main__":
+    print(f"{N:,} mixed get/put operations, capacity 1,000\n")
+    measure("hand-written LRU", run_lru)
+
+    def ordered_dict_run() -&gt; None:
+        cache = OrderedDictLRU(1_000)
+        for i in range(N):
+            key = f"k{i % 1_500}"
+            cache.get(key)
+            cache.put(key, i)
+
+    measure("OrderedDict LRU", ordered_dict_run)
+
+    def lfu_run() -&gt; None:
+        cache = LFUCache(1_000)
+        for i in range(N):
+            key = f"k{i % 1_500}"
+            cache.get(key)
+            cache.put(key, i)
+
+    measure("LFU buckets", lfu_run)
+
+    def lru_cache_run() -&gt; None:
+        cached_square.cache_clear()
+        for i in range(N):
+            cached_square(i % 1_500)
+
+    measure("functools.lru_", lru_cache_run)</code></pre>
+      </div>
+
+      <p>
+        Expect the hand-written version to be slower than <code>OrderedDict</code> in Python — it is pure-Python
+        pointer chasing against a C implementation. That is the honest result, and the discussion it forces is worth
+        more than a win would be: asymptotic equivalence does not mean equal constants, and the reason to write the
+        linked list by hand is to understand the <code>OrderedDict</code> you would ship.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The simulation prints four capacities and three policies, LFU beats LRU on
+          the skewed trace, and the benchmark prints four implementations. You have one unexpected result written
+          down with an explanation — that paragraph is a distinction-level answer.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — A CLI, a decision table, and the viva questions</h2>
+      </div>
+
+      <p>
+        Ten lines of <code>argparse</code> make the work runnable by a marker. Then the deliverable that actually
+        distinguishes a capstone: a table saying when you would choose each structure.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — cli.py</span>
+        <pre><code>"""Replay a trace and report hit ratios: python cli.py --capacity 200 --length 50000."""
+
+import argparse
+
+from cache.lfu import LFUCache
+from cache.lru import LRUCache
+from simulate import replay, zipf_trace
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(prog="cachewright")
+    parser.add_argument("--capacity", type=int, default=200)
+    parser.add_argument("--length", type=int, default=50_000)
+    parser.add_argument("--keys", type=int, default=2_000)
+    parser.add_argument("--skew", type=float, default=1.2)
+    args = parser.parse_args(argv)
+
+    trace = zipf_trace(args.keys, args.length, args.skew)
+    lru = LRUCache(args.capacity)
+    lfu = LFUCache(args.capacity)
+
+    lru_ratio = replay(lru, trace)
+    lfu_ratio = replay(lfu, trace)
+
+    print(f"capacity {args.capacity}, {args.length:,} accesses, {args.keys:,} keys")
+    print(f"  LRU  {lru_ratio:6.1%} hit ratio, {lru.evictions:,} evictions")
+    print(f"  LFU  {lfu_ratio:6.1%} hit ratio, {lfu.evictions:,} evictions")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>Policy / structure</th><th>Evict</th><th>Choose it when</th><th>Weakness</th></tr></thead>
+        <tbody>
+          <tr><td>FIFO dict</td><td>Oldest inserted</td><td>Almost never — only for a fixed replay window.</td><td>Evicts hot keys; the demonstration in step 2.</td></tr>
+          <tr><td>LRU (list + dict)</td><td>Least recently used</td><td>Locality over time: session data, page cache, API responses.</td><td>One scan flushes the working set.</td></tr>
+          <tr><td>LFU (buckets)</td><td>Least frequent, LRU tie-break</td><td>Stable popularity: reference data, thumbnails, config.</td><td>Stale favourites pin slots without decay.</td></tr>
+          <tr><td>TTL LRU</td><td>Expiry then LRU</td><td>Data with a real deadline: sessions, tokens, tokens-from-API.</td><td>Dead entries hold capacity until read.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>The questions you will be asked</h3>
+      <ul>
+        <li><strong>Why a doubly linked list and not a singly linked one?</strong> Removal needs the predecessor;
+          holding the node does not give you its predecessor in O(1).</li>
+        <li><strong>Why sentinels?</strong> To remove the null checks at the head and tail, which are the usual source
+          of corruption bugs in hand-written lists.</li>
+        <li><strong>Is your LFU really O(1)?</strong> Yes in the average case: dict lookups are average O(1),
+          <code>OrderedDict.move_to_end</code> and <code>popitem</code> are O(1). Say "average case" — hashing has
+          worst cases.</li>
+        <li><strong>Why not just use <code>functools.lru_cache</code>?</strong> It caches a function's results and
+          gives you no eviction hooks, no TTL, no metrics per key. The benchmark quantifies the constant-factor cost
+          of building it yourself.</li>
+        <li><strong>How would you make it thread-safe?</strong> A lock around each mutation, or a sharded cache with
+          one lock per shard; say what that does to the O(1) claim (it becomes O(1) plus lock contention).</li>
+      </ul>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python cli.py --capacity 200 --length 50000</code> prints two hit ratios
+          and two eviction counts, <code>pytest -q</code> is green, and the README has the decision table plus one
+          limitation (stale LFU favourites, or TTL entries holding capacity).</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>Frequency decay.</strong> Halve frequencies every N operations so yesterday's favourite can lose.
+          Measure the hit-ratio change on the Zipf trace and on a trace with a popularity shift mid-run.</li>
+        <li><strong>Sharded thread-safe cache.</strong> Four shards, one <code>threading.Lock</code> each, and a
+          stress test with 8 threads. Report throughput with 1, 2, 4 and 8 threads — the number will surprise you.</li>
+        <li><strong>ARC or 2Q.</strong> Implement a two-queue policy and compare hit ratios with LRU and LFU on the
+          same trace. This is a genuine algorithm-design step, not a variation.</li>
+        <li><strong>Memory accounting.</strong> Track approximate bytes per entry with <code>sys.getsizeof</code> and
+          demonstrate a byte-bounded cache instead of an entry-bounded one.</li>
+        <li><strong>Real trace.</strong> Instrument a small web app (or use a public access log) and replay a real
+          trace. Compare the hit ratio with the synthetic one and explain the gap.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Correctness</td><td>25%</td><td>LRU, TTL and LFU pass differential tests against a naive model; capacity invariant asserted under random operations.</td></tr>
+          <tr><td>Complexity</td><td>25%</td><td>O(1) argued from the data structures, not asserted; the list/dict sync invariant stated explicitly.</td></tr>
+          <tr><td>Design</td><td>20%</td><td>Injectible clock, sentinel nodes, stats separated from policy, no hidden global state.</td></tr>
+          <tr><td>Evidence</td><td>20%</td><td>Hit-ratio table across capacities, ops/sec comparison including the stdlib, one explained anomaly.</td></tr>
+          <tr><td>Communication</td><td>10%</td><td>Decision table, known weaknesses, and a reproduce section that runs in two commands.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Writing three policies and benchmarking none, or benchmarking all three
+          on a uniform random trace where they behave identically. A uniform trace has no popularity skew, so LRU,
+          LFU and FIFO converge — the result is true and useless. Use a skewed trace and say why.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="dsa.html">
+        <span class="dir">Previous in series</span>
+        ← CampusNav · graphs
+      </a>
+      <a class="next" href="dsa-scheduling.html">
+        <span class="dir">Next in series</span>
+        Tempo · scheduling →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Cachewright, DSA Capstone 2.</span>
+  <span>Python standard library · hash maps · linked lists · LFU · benchmarks</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

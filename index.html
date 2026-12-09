@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capstone Lab — nine guided computer science capstone projects</title>
+<meta name="description" content="Nine complete capstone walkthroughs for computer science students: general CS, data engineering, SQL, Python + SQL, Django, and four data structures &amp; algorithms projects. Every step explains the code being written.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="home">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="wrap">
+  <section class="hero" id="main">
+    <p class="tag intermediate">Nine walkthroughs · 72 steps</p>
+    <h1>A capstone you can build, explain, and defend.</h1>
+    <p class="lede">
+      These are not project ideas. Each one is a full walkthrough: you write the code step by step, and
+      every step tells you what the code does, why it is written that way, and how to prove it works
+      before you move on. Pick the track that matches your placement — or work through all nine.
+    </p>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="computer-science.html">Start with Computer Science</a>
+      <a class="btn btn-ghost" href="#projects">See all nine projects</a>
+    </div>
+  </section>
+</div>
+
+<div class="wrap">
+  <div class="section-head" id="projects">
+    <h2>Six tracks, nine walkthroughs</h2>
+    <span class="tag">Pick one, or build them in order</span>
+  </div>
+  <p class="section-sub">
+    Each project is self-contained and takes roughly 15–30 hours of focused work. Steps are ordered so
+    that something runnable exists from step two onwards — no big-bang integration at the end. The data
+    structures &amp; algorithms track has four projects; the other three are listed further down the page.
+  </p>
+
+  <ul class="card-grid">
+    <li>
+      <a class="card" href="computer-science.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">CS</span>
+          <span class="tag intermediate">Intermediate</span>
+        </div>
+        <h3>Computer Science Capstone</h3>
+        <p>Build <strong>Feedback Lens</strong>: a tested, packaged Python CLI that reads course feedback,
+           scores sentiment, and writes a report. The capstone where the engineering process is the point.</p>
+        <span class="stack">Python · pytest · argparse · CI</span>
+        <div class="card-foot">
+          <span>8 steps · 15–20 h</span>
+          <span class="card-progress" data-progress-for="computer-science" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="data-engineer.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">DE</span>
+          <span class="tag advanced">Advanced</span>
+        </div>
+        <h3>Data Engineer Capstone</h3>
+        <p>Build <strong>Rideline</strong>: an idempotent, restartable ELT pipeline that lands raw ride files,
+           validates contracts, transforms with pandas, and loads analytics tables into DuckDB.</p>
+        <span class="stack">Python · pandas · DuckDB · DAG runner</span>
+        <div class="card-foot">
+          <span>8 steps · 20–30 h</span>
+          <span class="card-progress" data-progress-for="data-engineer" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="sql.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">SQL</span>
+          <span class="tag intermediate">Intermediate</span>
+        </div>
+        <h3>SQL Capstone</h3>
+        <p>Design and query <strong>Lantern Library</strong> on PostgreSQL: normalized schema, constraints,
+           joins, window functions, recursive CTEs, indexes, and query plans you can read.</p>
+        <span class="stack">PostgreSQL · psql · EXPLAIN ANALYZE</span>
+        <div class="card-foot">
+          <span>8 steps · 12–18 h</span>
+          <span class="card-progress" data-progress-for="sql" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="python-sql.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">Py</span>
+          <span class="tag intermediate">Intermediate</span>
+        </div>
+        <h3>Python + SQL Capstone</h3>
+        <p>Build <strong>Stockroom</strong>: a transactional data layer over SQLite — parameterized queries,
+           safe transactions, reporting aggregates, and a JSON API, with the N+1 fix measured.</p>
+        <span class="stack">Python · sqlite3 · Flask · pytest</span>
+        <div class="card-foot">
+          <span>8 steps · 18–24 h</span>
+          <span class="card-progress" data-progress-for="python-sql" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="django.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">Dj</span>
+          <span class="tag intermediate">Intermediate</span>
+        </div>
+        <h3>Django Capstone</h3>
+        <p>Build <strong>Capstone Tracker</strong>: a full web app where students log milestones and staff
+           review submissions — models, migrations, views, forms, auth, permissions, tests.</p>
+        <span class="stack">Django · SQLite · templates · auth</span>
+        <div class="card-foot">
+          <span>8 steps · 20–26 h</span>
+          <span class="card-progress" data-progress-for="django" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="dsa.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">DSA</span>
+          <span class="tag advanced">Advanced</span>
+        </div>
+        <h3>Data Structures &amp; Algorithms Capstone</h3>
+        <p>Build <strong>CampusNav</strong>: a graph router plus building autocomplete. BFS, Dijkstra with a
+           heap, a trie, top-k ranking, and a benchmark table that backs every complexity claim.</p>
+        <span class="stack">Python · heapq · graphs · tries</span>
+        <div class="card-foot">
+          <span>8 steps · 18–24 h</span>
+          <span class="card-progress" data-progress-for="dsa" hidden></span>
+        </div>
+      </a>
+    </li>
+  </ul>
+</div>
+
+<div class="wrap">
+  <div class="section-head" id="dsa-series">
+    <h2>More data structures &amp; algorithms projects</h2>
+    <span class="tag advanced">DSA series</span>
+  </div>
+  <p class="section-sub">
+    CampusNav is the entry point; these three continue the same track with a different core structure each.
+    They assume the graph project is done, so the format — eight steps, a checkpoint each, a benchmark at
+    the end — will already feel familiar.
+  </p>
+
+  <ul class="card-grid">
+    <li>
+      <a class="card" href="dsa-cache.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">Ca</span>
+          <span class="tag advanced">Advanced</span>
+        </div>
+        <h3>Cachewright: an LRU/LFU cache engine</h3>
+        <p>Build an O(1) LRU cache from a hash map and a doubly linked list, add TTL expiry and LFU
+           eviction with frequency buckets, then measure hit ratios against the standard library.</p>
+        <span class="stack">Python · linked lists · LFU · trace simulation</span>
+        <div class="card-foot">
+          <span>8 steps · 16–22 h</span>
+          <span class="card-progress" data-progress-for="dsa-cache" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="dsa-scheduling.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">Te</span>
+          <span class="tag advanced">Advanced</span>
+        </div>
+        <h3>Tempo: an exam scheduling engine</h3>
+        <p>Prove the greedy interval rule with an exchange argument, then break it with weighted
+           sessions and rebuild it as dynamic programming with binary search. Rooms come from a heap.</p>
+        <span class="stack">Python · greedy · DP · heaps · proofs</span>
+        <div class="card-foot">
+          <span>8 steps · 18–24 h</span>
+          <span class="card-progress" data-progress-for="dsa-scheduling" hidden></span>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="card" href="dsa-ranges.html">
+        <div class="card-top">
+          <span class="card-icon" aria-hidden="true">Gr</span>
+          <span class="tag advanced">Advanced</span>
+        </div>
+        <h3>Gridwatch: range queries at scale</h3>
+        <p>Answer sums, minima, point updates and range-add maxima over 105,120 meter readings with
+           prefix sums, a sparse table, a Fenwick tree and a lazy segment tree — verified differentially.</p>
+        <span class="stack">Python · Fenwick · segment tree · benchmarks</span>
+        <div class="card-foot">
+          <span>8 steps · 20–26 h</span>
+          <span class="card-progress" data-progress-for="dsa-ranges" hidden></span>
+        </div>
+      </a>
+    </li>
+  </ul>
+</div>
+
+<div class="wrap">
+  <div class="section-head">
+    <h2>How every walkthrough works</h2>
+  </div>
+  <p class="section-sub">
+    The format is the same on all six pages, so you always know what to do next.
+  </p>
+
+  <div class="split">
+    <div class="box">
+      <h3>1. You read the goal first</h3>
+      <p>Every step opens with the job of that step in one or two sentences, before any code appears. If you
+         cannot say what the step is for, stop and reread — that is the habit that makes a capstone
+         defensible in a viva.</p>
+    </div>
+    <div class="box">
+      <h3>2. You type the code yourself</h3>
+      <p>Code blocks are complete files or complete functions, not fragments with <code>...</code> in the
+         middle. Type them — do not paste — for the first project. The comments inside the code explain the
+         non-obvious lines.</p>
+    </div>
+    <div class="box">
+      <h3>3. You check the checkpoint</h3>
+      <p>Each step ends with a <em>Checkpoint</em>: the exact command or observation that proves the step
+         works. Green means go. If it fails, the fix belongs to this step, not the next one.</p>
+    </div>
+    <div class="box">
+      <h3>4. You extend it</h3>
+      <p>Every project ends with stretch goals and a rubric. The base build earns a solid pass; the stretch
+         goals are where a distinction lives, because they force you to change a design you already
+         committed to.</p>
+    </div>
+  </div>
+
+  <h3>Suggested orders</h3>
+  <table>
+    <thead>
+      <tr><th>If your placement is…</th><th>Build in this order</th><th>Why</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Data / analytics</td>
+        <td><a href="sql.html">SQL</a> → <a href="python-sql.html">Python + SQL</a> → <a href="data-engineer.html">Data Engineer</a></td>
+        <td>Schema first, then the application layer, then orchestration and scale.</td>
+      </tr>
+      <tr>
+        <td>Web / backend</td>
+        <td><a href="python-sql.html">Python + SQL</a> → <a href="django.html">Django</a> → <a href="computer-science.html">Computer Science</a></td>
+        <td>Learn the data layer by hand so Django's ORM is not magic.</td>
+      </tr>
+      <tr>
+        <td>Software engineering</td>
+        <td><a href="computer-science.html">Computer Science</a> → <a href="dsa.html">Data Structures</a> → <a href="django.html">Django</a></td>
+        <td>Process and testing first, then algorithmic reasoning, then a full application.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="wrap">
+  <div class="section-head">
+    <h2>Publish it on GitHub Pages</h2>
+  </div>
+  <p class="section-sub">
+    This site is plain HTML, CSS and JavaScript — no build step — so GitHub Pages can serve the repository
+    root directly. Put your own walkthroughs in the same shape and your cohort gets the same site.
+  </p>
+
+  <ol>
+    <li>Create a repository and push these files to the <code>main</code> branch.</li>
+    <li>In the repository, open <strong>Settings → Pages</strong>.</li>
+    <li>Under <strong>Build and deployment → Source</strong>, choose <strong>GitHub Actions</strong>.</li>
+    <li>Push a commit. The included workflow (<code>.github/workflows/pages.yml</code>) uploads the folder
+        and publishes it at <code>https://&lt;user&gt;.github.io/&lt;repo&gt;/</code>.</li>
+  </ol>
+
+  <p>
+    If you prefer the classic route: choose <strong>Deploy from a branch</strong>, select <code>main</code>
+    and <code>/ (root)</code>. The <code>.nojekyll</code> file in this repo stops Jekyll from touching the
+    files. All links in these pages are relative, so the site works from a subpath such as
+    <code>/capstone-lab/</code> without changes.
+  </p>
+
+  <div class="note">
+    <p><strong>Adding another walkthrough:</strong> copy any project page, change
+      <code>data-page="…"</code> on the <code>&lt;body&gt;</code>, replace the
+      <code>&lt;section class="step"&gt;</code> blocks, and add a link to the navigation in every page.
+      Progress tracking, the sidebar, copy buttons and the mobile menu all pick it up automatically.</p>
+  </div>
+
+  <h3>What a strong submission contains</h3>
+  <ul>
+    <li><strong>A running artifact</strong> — a command, a URL, or a script the examiner can execute in under two minutes.</li>
+    <li><strong>A README with a reproduce section</strong> — install, seed, run, test. Copy-pasteable.</li>
+    <li><strong>Evidence</strong> — test output, a query plan, a benchmark table, a screenshot. Claims without evidence do not count.</li>
+    <li><strong>A design decision you reversed</strong> — the strongest answers come from a choice that failed and what you changed.</li>
+    <li><strong>Known limitations</strong> — an honest list beats a fake complete.</li>
+  </ul>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — nine guided builds for computer science students.</span>
+  <span>Static site · no dependencies · deploy from the repository root.</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1013 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data Structures and Algorithms Capstone — CampusNav walkthrough</title>
+<meta name="description" content="A step-by-step DSA capstone: model a campus graph, run BFS and Dijkstra with a heap, build a trie for autocomplete, use heaps for top-k, and benchmark every complexity claim.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="dsa">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span>Data Structures &amp; Algorithms Capstone
+    </div>
+
+    <nav class="series" aria-label="Data structures and algorithms series">
+      <span class="series-label">DSA series</span>
+      <a href="dsa.html" aria-current="page">CampusNav · graphs</a>
+      <a href="dsa-cache.html">Cachewright · caches</a>
+      <a href="dsa-scheduling.html">Tempo · scheduling</a>
+      <a href="dsa-ranges.html">Gridwatch · range queries</a>
+    </nav>
+
+    <p class="tag advanced">8 steps · Advanced</p>
+    <h1>CampusNav: a data structures capstone</h1>
+    <p class="lede">
+      You will build the navigation core of a campus wayfinding app: shortest walking routes across a weighted
+      graph, step-free routes for accessibility, instant building-name autocomplete from a trie, and a top-k
+      "busiest locations" report. Then you will benchmark each one and state its complexity with numbers that
+      match — because a DSA capstone without measurements is an essay.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Library + CLI + benchmark report</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+ standard library only</span></li>
+      <li><span class="label">Time</span><span class="value">18–24 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">Big-O, dictionaries, queues, graphs, heaps</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">The system</h2>
+    <div class="tree" aria-label="System overview">
+data/campus_locations.csv   id,name,kind,lat,lon
+data/campus_paths.csv       a,b,minutes,step_free
+
+campusnav/
+├── graph.py           CampusGraph: adjacency dict of typed edges
+├── routing.py         bfs() and dijkstra(), including step-free mode
+├── autocomplete.py    Trie with prefix search
+├── ranking.py         top-k with a heap vs full sort
+├── cli.py             `python -m campusnav.cli route B01 B14 --step-free`
+└── bench.py           timeit harness + complexity table
+
+Three structures, three different reasons:
+  adjacency dict   O(1) neighbour lookup, O(V + E) memory
+  deque (BFS)      O(1) popleft, so BFS stays O(V + E)
+  binary heap      O(log V) push/pop, so Dijkstra stays O((V + E) log V)
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Frame the problem and write the complexity budget</h2>
+      </div>
+
+      <p>
+        Start by writing down what "fast" means here, before you have code to be fast in. That paragraph is the
+        spine of your report and it stops the scope creep that kills DSA projects — every feature must justify its
+        place against a stated budget.
+      </p>
+
+      <div class="note">
+        <p><strong>Budget.</strong> A campus has under 500 locations and under 2,000 paths. A route query must
+          return in under 20 ms on a laptop. Autocomplete over 500 building names must return the top 5 matches in
+          under 1 ms. Ranking 10,000 visit counts must return the top 10 faster than sorting all of them, and the
+          benchmark must show where that stops being true.</p>
+      </div>
+
+      <p>
+        That last clause is the honest version of "I used a heap because it is faster". A heap wins for small
+        <em>k</em>; for <em>k</em> equal to <em>n</em> it loses to <code>sorted()</code>, which is written in C.
+        Step 6 makes you measure the crossover.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>mkdir campusnav-project &amp;&amp; cd campusnav-project
+python -m venv .venv
+source .venv/bin/activate
+mkdir -p campusnav data tests
+
+cat &gt; data/campus_locations.csv &lt;&lt;'CSV'
+id,name,kind,lat,lon
+B01,Ashby Library,building,51.5001,-0.1201
+B02,Halden Hall,residence,51.5009,-0.1188
+B03,Millbrook Labs,building,51.5014,-0.1219
+B04,Orchard Cafe,food,51.4998,-0.1225
+B05,North Gate,entrance,51.5022,-0.1204
+B06,Riverside Sports Hall,sport,51.4987,-0.1193
+B07,Senate House,admin,51.5010,-0.1231
+B08,Turing Building,building,51.5020,-0.1222
+CSV
+
+cat &gt; data/campus_paths.csv &lt;&lt;'CSV'
+a,b,minutes,step_free
+B01,B02,3,yes
+B01,B04,4,yes
+B01,B03,6,no
+B02,B05,2,yes
+B02,B08,5,no
+B03,B07,3,yes
+B03,B08,2,no
+B04,B06,7,yes
+B05,B08,4,yes
+B06,B07,6,no
+B07,B08,5,yes
+B01,B07,9,no
+CSV
+
+echo "fixtures written"</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Two CSVs with 8 locations and 12 paths, and a written budget you can point at
+          later. Read the path list and note that B01→B03 is 6 minutes direct but B01→B02→B05→B08→B03 is
+          3+2+4+2 = 11 — so shortest time and fewest hops are different questions. That distinction is step 3 versus
+          step 4.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — The graph: adjacency dict of typed edges</h2>
+      </div>
+
+      <p>
+        An adjacency <em>list</em> stored in a dict gives O(1) neighbour lookup and O(V + E) memory — the right
+        structure for a sparse graph like a campus, where each node has a handful of edges. An adjacency matrix
+        would allocate V² cells and answer a question you rarely ask ("is there an edge?") in the same O(1).
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/graph.py</span>
+        <pre><code>"""The campus graph: nodes are location ids, edges are walking paths."""
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True)
+class Edge:
+    """A directed edge. Undirected paths are stored as two of these."""
+
+    to: str
+    minutes: float
+    step_free: bool
+
+
+@dataclass(frozen=True)
+class Location:
+    id: str
+    name: str
+    kind: str
+
+
+class CampusGraph:
+    """Sparse weighted graph built from two CSV files.
+
+    `_adj` maps a node id to its outgoing edges. Missing keys mean "no edges",
+    which the accessor handles so callers never see a KeyError.
+    """
+
+    def __init__(self) -&gt; None:
+        self._adj: dict[str, list[Edge]] = {}
+        self.locations: dict[str, Location] = {}
+
+    # ---------------------------------------------------------------- build
+
+    def add_location(self, location: Location) -&gt; None:
+        self.locations[location.id] = location
+        self._adj.setdefault(location.id, [])
+
+    def add_path(self, a: str, b: str, minutes: float, step_free: bool) -&gt; None:
+        """Add a bidirectional path. Raises if either endpoint is unknown."""
+        if minutes &lt;= 0:
+            raise ValueError(f"path {a}-{b} must take positive time")
+        for node in (a, b):
+            if node not in self._adj:
+                raise KeyError(f"unknown location {node!r}")
+
+        self._adj[a].append(Edge(b, minutes, step_free))
+        self._adj[b].append(Edge(a, minutes, step_free))
+
+    @classmethod
+    def from_csv(cls, locations_path: str | Path, paths_path: str | Path) -&gt; "CampusGraph":
+        graph = cls()
+
+        with Path(locations_path).open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                graph.add_location(Location(row["id"].strip(), row["name"].strip(),
+                                            row["kind"].strip()))
+
+        with Path(paths_path).open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                graph.add_path(
+                    row["a"].strip(),
+                    row["b"].strip(),
+                    float(row["minutes"]),
+                    row["step_free"].strip().lower() in {"yes", "true", "1"},
+                )
+
+        return graph
+
+    # ---------------------------------------------------------------- query
+
+    def neighbours(self, node: str, step_free_only: bool = False) -&gt; list[Edge]:
+        edges = self._adj.get(node, [])
+        if step_free_only:
+            return [edge for edge in edges if edge.step_free]
+        return edges
+
+    def nodes(self) -&gt; list[str]:
+        return list(self._adj)
+
+    def name_of(self, node: str) -&gt; str:
+        location = self.locations.get(node)
+        return location.name if location else node
+
+    def is_connected(self, start: str, goal: str, step_free_only: bool = False) -&gt; bool:
+        """Reachability check used by the CLI and by the tests."""
+        from collections import deque
+
+        seen = {start}
+        queue = deque([start])
+        while queue:
+            current = queue.popleft()
+            if current == goal:
+                return True
+            for edge in self.neighbours(current, step_free_only):
+                if edge.to not in seen:
+                    seen.add(edge.to)
+                    queue.append(edge.to)
+        return False</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Why <code>slots=True</code> and <code>frozen=True</code>?</strong> Frozen means an <code>Edge</code>
+          cannot be mutated by a careless shortcut in an algorithm — a class of bug that is very hard to see in a
+          graph traversal. Slots removes the per-instance <code>__dict__</code>, which matters when you build a
+          synthetic graph with a million edges in step 7.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>CampusGraph.from_csv(...)</code> gives
+          <code>len(graph.nodes()) == 8</code>, and <code>len(graph.neighbours("B01")) == 4</code> (B02, B04, B03,
+          B07). <code>graph.neighbours("B01", step_free_only=True)</code> should have 2 edges. An unknown id passed
+          to <code>add_path</code> raises <code>KeyError</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — BFS: fewest paths, not fewest minutes</h2>
+      </div>
+
+      <p>
+        Breadth-first search answers "what is the route with the fewest edges?". It works because a queue visits
+        nodes in order of distance, so the first time you reach the goal it is at minimum hop count. It is
+        <em>wrong</em> for walking time unless every edge costs the same — which is exactly what step 4 fixes.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/routing.py (BFS)</span>
+        <pre><code>"""Shortest-path algorithms. Each returns (cost_or_hops, path) or None."""
+
+from collections import deque
+
+from .graph import CampusGraph
+
+
+def bfs(graph: CampusGraph, start: str, goal: str,
+        step_free_only: bool = False) -&gt; tuple[int, list[str]] | None:
+    """Fewest-hop route. Returns (hops, [start, ..., goal]) or None if unreachable.
+
+    O(V + E) time: every node is enqueued at most once, every edge examined once.
+    `came_from` doubles as the visited set — no separate set needed, since a node
+    with a recorded predecessor has already been discovered.
+    """
+    if start == goal:
+        return 0, [start]
+
+    came_from: dict[str, str] = {}
+    queue: deque[str] = deque([start])
+
+    while queue:
+        current = queue.popleft()
+        for edge in graph.neighbours(current, step_free_only):
+            if edge.to in came_from or edge.to == start:
+                continue
+            came_from[edge.to] = current
+            if edge.to == goal:
+                return _reconstruct(came_from, start, goal)
+            queue.append(edge.to)
+
+    return None
+
+
+def _reconstruct(came_from: dict[str, str], start: str, goal: str) -&gt; tuple[int, list[str]]:
+    """Walk predecessors backwards, then reverse. O(path length)."""
+    path = [goal]
+    while path[-1] != start:
+        path.append(came_from[path[-1]])
+    path.reverse()
+    return len(path) - 1, path</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_routing.py (BFS cases)</span>
+        <pre><code>from campusnav.graph import CampusGraph
+from campusnav.routing import bfs
+
+LOCATIONS = "data/campus_locations.csv"
+PATHS = "data/campus_paths.csv"
+
+
+def graph() -&gt; CampusGraph:
+    return CampusGraph.from_csv(LOCATIONS, PATHS)
+
+
+def test_same_node_is_zero_hops():
+    hops, path = bfs(graph(), "B01", "B01")
+    assert (hops, path) == (0, ["B01"])
+
+
+def test_direct_neighbour_is_one_hop():
+    hops, path = bfs(graph(), "B01", "B02")
+    assert hops == 1 and path == ["B01", "B02"]
+
+
+def test_hop_count_ignores_weights():
+    # B01→B03 is 6 minutes direct, so BFS returns the direct edge, not the quicker route.
+    hops, path = bfs(graph(), "B01", "B03")
+    assert hops == 1 and path == ["B01", "B03"]
+
+
+def test_reachable_through_several_nodes():
+    hops, path = bfs(graph(), "B04", "B08")
+    assert path[0] == "B04" and path[-1] == "B08"
+    assert len(path) - 1 == hops
+
+
+def test_unreachable_returns_none():
+    g = graph()
+    g.add_location(type(g.locations["B01"])(id="X99", name="Island", kind="building"))
+    assert bfs(g, "B01", "X99") is None
+
+
+def test_step_free_mode_avoids_stairs():
+    g = graph()
+    result = bfs(g, "B04", "B08", step_free_only=True)
+    assert result is not None
+    for a, b in zip(result[1], result[1][1:]):
+        assert all(e.step_free for e in g.neighbours(a) if e.to == b)</code></pre>
+      </div>
+
+      <p>
+        That last test walks the <em>returned path</em> and re-checks every edge. Testing the answer against the
+        data is much stronger than asserting a specific list of ids, because it stays true when the fixture changes.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>bfs(graph, "B01", "B03")</code> returns 1 hop with the direct edge, even
+          though it is the slowest option. That is the bug step 4 exists to fix — and being able to explain why BFS is
+          wrong here is worth as much as the correct algorithm.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Dijkstra with a binary heap</h2>
+      </div>
+
+      <p>
+        Dijkstra answers "fastest route" by always expanding the cheapest known frontier node. The "cheapest known"
+        part is a priority queue, and <code>heapq</code> gives you one in the standard library. The algorithm is
+        O((V + E) log V) with a binary heap — and it only works because all your times are positive, which the
+        <code>add_path</code> guard already enforces.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/routing.py (Dijkstra)</span>
+        <pre><code>import heapq
+
+
+def dijkstra(graph: CampusGraph, start: str, goal: str,
+             step_free_only: bool = False) -&gt; tuple[float, list[str]] | None:
+    """Fastest route by walking minutes. Returns (minutes, path) or None.
+
+    Standard lazy-deletion Dijkstra: we push a new (cost, node) whenever we find a
+    cheaper way to reach a node, and skip stale entries when they surface. That is
+    simpler than a decrease-key heap and costs at most O(E) extra heap entries.
+    """
+    if start == goal:
+        return 0.0, [start]
+
+    best: dict[str, float] = {start: 0.0}
+    came_from: dict[str, str] = {}
+    heap: list[tuple[float, str]] = [(0.0, start)]
+    settled: set[str] = set()
+
+    while heap:
+        cost, current = heapq.heappop(heap)
+
+        if current in settled:              # stale entry from an earlier, worse push
+            continue
+        settled.add(current)
+
+        if current == goal:
+            hops, path = _reconstruct(came_from, start, goal)
+            return cost, path
+
+        for edge in graph.neighbours(current, step_free_only):
+            if edge.to in settled:
+                continue
+            candidate = cost + edge.minutes
+            if candidate &lt; best.get(edge.to, float("inf")):
+                best[edge.to] = candidate
+                came_from[edge.to] = current
+                heapq.heappush(heap, (candidate, edge.to))
+
+    return None</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_routing.py (Dijkstra cases)</span>
+        <pre><code>import pytest
+
+from campusnav.routing import bfs, dijkstra
+
+
+def test_dijkstra_prefers_faster_indirect_route():
+    # B01→B02→B05→B08→B03 costs 3+2+4+2 = 11 minutes; direct is 6. Direct wins here,
+    # so build a case where the detour is genuinely faster.
+    g = graph()
+    cost, path = dijkstra(g, "B04", "B06")
+    assert cost == 7 and path == ["B04", "B06"]        # direct edge is the only route
+
+
+def test_dijkstra_beats_bfs_on_a_longer_but_faster_route():
+    g = graph()
+    # Remove the direct B01→B03 edge so BFS and Dijkstra must both take a detour.
+    g._adj["B01"] = [e for e in g._adj["B01"] if e.to != "B03"]
+    g._adj["B03"] = [e for e in g._adj["B03"] if e.to != "B01"]
+
+    bfs_hops, _ = bfs(g, "B01", "B03")
+    cost, path = dijkstra(g, "B01", "B03")
+
+    # B01→B02→B05→B08→B03 = 3+2+4+2 = 11; B01→B07→B03 = 9+3 = 12.
+    assert path == ["B01", "B02", "B05", "B08", "B03"]
+    assert cost == 11
+    assert len(path) - 1 == bfs_hops                   # same hops, but proved minimal cost
+
+
+def test_cost_matches_the_sum_of_edges():
+    g = graph()
+    cost, path = dijkstra(g, "B02", "B06")
+    total = 0
+    for a, b in zip(path, path[1:]):
+        total += min(e.minutes for e in g.neighbours(a) if e.to == b)
+    assert cost == pytest.approx(total)
+
+
+def test_step_free_route_may_cost_more():
+    g = graph()
+    free_cost, free_path = dijkstra(g, "B01", "B08", step_free_only=True)
+    any_cost, _ = dijkstra(g, "B01", "B08")
+    assert free_cost &gt;= any_cost                        # accessibility can cost time
+    for a, b in zip(free_path, free_path[1:]):
+        assert any(e.step_free for e in g.neighbours(a) if e.to == b)
+
+
+def test_unreachable_in_step_free_mode_returns_none():
+    g = graph()
+    # B06 is only reachable by a path with stairs once we drop the accessible ones.
+    g._adj["B06"] = [e for e in g._adj["B06"] if not e.step_free]
+    g._adj["B04"] = [e for e in g._adj["B04"] if e.to != "B06"]
+    g._adj["B07"] = [e for e in g._adj["B07"] if e.to != "B06"]
+    assert dijkstra(g, "B01", "B06", step_free_only=True) is None</code></pre>
+      </div>
+
+      <p>
+        The invariant test — <code>test_cost_matches_the_sum_of_edges</code> — is the one that catches real bugs. It
+        recomputes the cost from the returned path and compares. If your relaxation step is wrong, this fails; a test
+        that hardcodes a number would need updating and might hide the error instead.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All routing tests pass, and on the fixture
+          <code>dijkstra(g, "B04", "B08")</code> returns a cost strictly less than
+          <code>bfs(g, "B04", "B08")</code>'s route summed by minutes in at least one case you can point at. Print
+          both routes side by side and keep the output for your report.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — A trie for building autocomplete</h2>
+      </div>
+
+      <p>
+        Autocomplete needs "every name starting with these letters, quickly". A sorted list with
+        <code>bisect</code> does that in O(log n + k) and is a legitimate answer — but a trie makes the intent
+        explicit and is the structure the syllabus wants. In a trie, the prefix walk costs O(p) in the length of the
+        prefix, independent of how many names you stored.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/autocomplete.py</span>
+        <pre><code>"""Prefix search over location names using a trie."""
+
+from dataclasses import dataclass, field
+
+from .graph import CampusGraph
+
+
+@dataclass
+class TrieNode:
+    children: dict[str, "TrieNode"] = field(default_factory=dict)
+    terminal: list[tuple[str, str]] = field(default_factory=list)   # (location_id, name)
+
+
+class LocationTrie:
+    """Case-insensitive trie of location names.
+
+    Insert is O(p); prefix search is O(p + r) where p is the prefix length and r is
+    the number of characters in the returned matches — not the number of stored names.
+    """
+
+    def __init__(self) -&gt; None:
+        self.root = TrieNode()
+        self.size = 0
+
+    def insert(self, location_id: str, name: str) -&gt; None:
+        node = self.root
+        for char in name.lower():
+            node = node.children.setdefault(char, TrieNode())
+        node.terminal.append((location_id, name))
+        self.size += 1
+
+    @classmethod
+    def from_graph(cls, graph: CampusGraph) -&gt; "LocationTrie":
+        trie = cls()
+        for location in graph.locations.values():
+            trie.insert(location.id, location.name)
+        return trie
+
+    def search(self, prefix: str, limit: int = 5) -&gt; list[tuple[str, str]]:
+        """Return up to `limit` (location_id, name) pairs whose name starts with prefix."""
+        prefix = prefix.strip().lower()
+        if not prefix:
+            return []
+
+        node = self.root
+        for char in prefix:
+            node = node.children.get(char)
+            if node is None:
+                return []                      # prefix not present: O(p) and stop
+
+        results: list[tuple[str, str]] = []
+        stack = [node]
+        while stack and len(results) &lt; limit:
+            current = stack.pop()
+            if current.terminal:
+                results.extend(current.terminal)
+            # Depth-first, shallowest-first is enough for a demo; sorting by name
+            # is deferred to the caller so the hot path stays allocation-light.
+            stack.extend(sorted(current.children.values(), key=lambda n: len(n.children)))
+
+        return results[:limit]</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_autocomplete.py</span>
+        <pre><code>from campusnav.autocomplete import LocationTrie
+from campusnav.graph import CampusGraph
+
+
+def trie() -&gt; LocationTrie:
+    return LocationTrie.from_graph(CampusGraph.from_csv(
+        "data/campus_locations.csv", "data/campus_paths.csv"))
+
+
+def test_exact_prefix_returns_one():
+    results = trie().search("Ashby")
+    assert results == [("B01", "Ashby Library")]
+
+
+def test_prefix_is_case_insensitive():
+    assert trie().search("ash") == trie().search("ASH") == [("B01", "Ashby Library")]
+
+
+def test_unknown_prefix_returns_empty():
+    assert trie().search("Zebra") == []
+
+
+def test_empty_prefix_returns_nothing_not_everything():
+    assert trie().search("   ") == []
+
+
+def test_limit_is_respected():
+    t = trie()
+    assert len(t.search("b", limit=2)) &lt;= 2
+
+
+def test_shared_prefix_fans_out():
+    # "Turing Building" and "The..." style names exercise the branching case.
+    names = [name for _, name in trie().search("t", limit=10)]
+    assert any(name.startswith("Turing") for name in names)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>trie.search("m")</code> finds Millbrook Labs;
+          <code>search("a")</code> finds Ashby Library. Insert 10,000 synthetic names and confirm a lookup still
+          returns in microseconds — the prefix walk does not touch the other 9,990 entries.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Top-k with a heap, and the crossover point</h2>
+      </div>
+
+      <p>
+        "Ten busiest locations" is a top-k problem. Sorting everything is O(n log n); a heap of size k is
+        O(n log k). For k = 10 and n = 10,000, that is a real difference in theory — and sometimes not in practice,
+        because Python's <code>sorted</code> is written in C and <code>heapq</code> operations cross the interpreter
+        boundary per item. Measure, then decide.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/ranking.py</span>
+        <pre><code>"""Top-k selection: heap vs full sort, with the trade-off made explicit."""
+
+import heapq
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Ranked:
+    location_id: str
+    visits: int
+
+
+def top_k_sort(rows: list[Ranked], k: int) -&gt; list[Ranked]:
+    """O(n log n): sort everything, slice the front. Simple, allocation-heavy."""
+    return sorted(rows, key=lambda r: r.visits, reverse=True)[:k]
+
+
+def top_k_heap(rows: list[Ranked], k: int) -&gt; list[Ranked]:
+    """O(n log k): keep a heap of the k best. Wins when k is much smaller than n.
+
+    heapq.nlargest already implements this correctly, including the small-k
+    shortcut to sorted(); the explicit version below is what the exam asks about.
+    """
+    if k &lt;= 0:
+        return []
+    if k &gt;= len(rows):
+        return top_k_sort(rows, len(rows))
+
+    heap: list[tuple[int, int, Ranked]] = []      # (visits, tiebreak, row)
+    for index, row in enumerate(rows):
+        if len(heap) &lt; k:
+            heapq.heappush(heap, (row.visits, index, row))
+        elif row.visits &gt; heap[0][0]:
+            heapq.heapreplace(heap, (row.visits, index, row))
+
+    return [row for _, _, row in sorted(heap, key=lambda item: (-item[0], item[1]))]
+
+
+# For comparison, the library version most production code should use:
+def top_k_builtin(rows: list[Ranked], k: int) -&gt; list[Ranked]:
+    return heapq.nlargest(k, rows, key=lambda r: r.visits)</code></pre>
+      </div>
+
+      <p>
+        Note the tie-break index in the heap tuple. Without it, two locations with the same visit count compare
+        their <code>Ranked</code> objects, and dataclasses without <code>order=True</code> raise
+        <code>TypeError</code>. A tuple whose first element is unique total-orders safely — a small detail that
+        breaks a lot of student heaps.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All three functions return the same ten locations in the same order for
+          random input with unique visit counts. With deliberate ties, document the tie-break rule you chose
+          (insertion order here) and test it once.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Benchmark harness: turn claims into a table</h2>
+      </div>
+
+      <p>
+        This step is the capstone's evidence. Generate graphs of increasing size, time each algorithm with
+        <code>timeit</code>, and print a table that shows the growth. Two rules: repeat each measurement (a single
+        run is noise on a laptop) and report the median, not the best.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/bench.py</span>
+        <pre><code>"""Benchmarks that back the complexity claims in the report.
+
+Run: python -m campusnav.bench
+"""
+
+import random
+import statistics
+import timeit
+
+from .autocomplete import LocationTrie
+from .graph import CampusGraph, Edge, Location
+from .ranking import Ranked, top_k_heap, top_k_sort
+from .routing import bfs, dijkstra
+
+
+def make_graph(nodes: int, extra_edges: int, seed: int = 3) -> CampusGraph:
+    """A connected campus-like graph: a ring plus random shortcuts.
+
+    The ring guarantees connectivity, so route queries always have an answer and
+    we measure algorithm cost rather than 'unreachable' short-circuits.
+    """
+    rng = random.Random(seed)
+    graph = CampusGraph()
+    for i in range(nodes):
+        graph.add_location(Location(f"N{i}", f"Location {i}", "building"))
+    for i in range(nodes):
+        graph.add_path(f"N{i}", f"N{(i + 1) % nodes}", rng.uniform(1, 9), rng.random() < 0.8)
+    for _ in range(extra_edges):
+        a, b = rng.sample(range(nodes), 2)
+        graph.add_path(f"N{a}", f"N{b}", rng.uniform(1, 12), rng.random() < 0.8)
+    return graph
+
+
+def time_call(func, number: int = 5) -&gt; float:
+    """Median milliseconds per call over `number` repetitions."""
+    timer = timeit.Timer(func)
+    samples = timer.repeat(repeat=number, number=1)
+    return statistics.median(samples) * 1000
+
+
+def bench_routing() -&gt; None:
+    print(f"{'nodes':&gt;8} {'edges':&gt;8} {'bfs ms':&gt;9} {'dijkstra ms':&gt;12}")
+    for nodes in (100, 500, 1_000, 5_000):
+        graph = make_graph(nodes, extra_edges=nodes * 2)
+        start, goal = "N0", f"N{nodes // 2}"
+        bfs_ms = time_call(lambda: bfs(graph, start, goal))
+        dij_ms = time_call(lambda: dijkstra(graph, start, goal))
+        edges = sum(len(graph.neighbours(n)) for n in graph.nodes()) // 2
+        print(f"{nodes:&gt;8} {edges:&gt;8} {bfs_ms:&gt;9.3f} {dij_ms:&gt;12.3f}")
+
+
+def bench_topk(n: int = 100_000) -&gt; None:
+    rng = random.Random(5)
+    rows = [Ranked(f"N{i}", rng.randint(1, 10_000)) for i in range(n)]
+
+    print(f"\n{'k':&gt;8} {'sort ms':&gt;10} {'heap ms':&gt;10}")
+    for k in (10, 100, 1_000, 10_000, n):
+        sort_ms = time_call(lambda: top_k_sort(rows, k))
+        heap_ms = time_call(lambda: top_k_heap(rows, k))
+        print(f"{k:&gt;8} {sort_ms:&gt;10.3f} {heap_ms:&gt;10.3f}")
+
+
+def bench_trie(count: int = 20_000) -&gt; None:
+    rng = random.Random(9)
+    trie = LocationTrie()
+    for i in range(count):
+        trie.insert(f"N{i}", f"{rng.choice(['Ashby', 'Halden', 'Millbrook', 'Turing'])} {i}")
+
+    prefix = "mill"
+    ms = time_call(lambda: trie.search(prefix, limit=5))
+    print(f"\ntrie: {count} names, prefix {prefix!r}: {ms:.4f} ms per search")
+
+
+if __name__ == "__main__":
+    bench_routing()
+    bench_topk()
+    bench_trie()</code></pre>
+      </div>
+
+      <p>What the table should look like, in shape rather than exact numbers:</p>
+
+      <table>
+        <thead><tr><th>Structure / algorithm</th><th>Theoretical</th><th>What you should observe</th></tr></thead>
+        <tbody>
+          <tr><td>BFS</td><td>O(V + E)</td><td>Roughly linear in edges; 10× nodes ⇒ ~10× time.</td></tr>
+          <tr><td>Dijkstra (heap)</td><td>O((V + E) log V)</td><td>Slightly superlinear: ~10–13× for 10× nodes.</td></tr>
+          <tr><td>Trie prefix search</td><td>O(p + r)</td><td>Flat as the dictionary grows — this is the headline result.</td></tr>
+          <tr><td>Top-k heap</td><td>O(n log k)</td><td>Faster than sort for small k; similar or slower as k → n.</td></tr>
+          <tr><td>Full sort</td><td>O(n log n)</td><td>Almost independent of k.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note">
+        <p><strong>Do not fake the result that does not fit.</strong> With 1,000 nodes, Dijkstra and BFS times will be
+          dominated by interpreter overhead and will look nearly flat. If your table contradicts the theory at small
+          sizes, say so and explain why (constant factors, cache behaviour, <code>heapq</code> being C). Explaining a
+          mismatch is a distinction-level answer; hiding it is not.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m campusnav.bench</code> completes in under a minute and prints
+          three tables. The trie timing stays roughly constant as <code>count</code> grows from 2,000 to 20,000 — if
+          it grows proportionally, your search is walking the whole trie instead of stopping at the prefix.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — CLI, write-up, and the questions you will be asked</h2>
+      </div>
+
+      <p>
+        A twenty-line CLI turns the library into something a marker can run. Two subcommands: <code>route</code> and
+        <code>find</code>. Keep the printing in the CLI; the library stays free of <code>print</code> so it is
+        testable.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — campusnav/cli.py</span>
+        <pre><code>"""Command line front end: `python -m campusnav.cli route B01 B08 --step-free`."""
+
+import argparse
+import sys
+
+from .autocomplete import LocationTrie
+from .graph import CampusGraph
+from .routing import bfs, dijkstra
+
+LOCATIONS = "data/campus_locations.csv"
+PATHS = "data/campus_paths.csv"
+
+
+def render(graph: CampusGraph, path: list[str], cost: float, unit: str) -&gt; str:
+    legs = [f"{graph.name_of(node)}" for node in path]
+    return f"{' → '.join(legs)}\n{len(path) - 1} legs, {cost:g} {unit}"
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(prog="campusnav")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    route = sub.add_parser("route", help="shortest walking time between two locations")
+    route.add_argument("start")
+    route.add_argument("goal")
+    route.add_argument("--step-free", action="store_true", help="only accessible paths")
+    route.add_argument("--hops", action="store_true", help="fewest legs instead of fastest")
+
+    find = sub.add_parser("find", help="autocomplete a location name")
+    find.add_argument("prefix")
+    find.add_argument("--limit", type=int, default=5)
+
+    args = parser.parse_args(argv)
+    graph = CampusGraph.from_csv(LOCATIONS, PATHS)
+
+    if args.cmd == "find":
+        for location_id, name in LocationTrie.from_graph(graph).search(args.prefix, args.limit):
+            print(f"{location_id}  {name}")
+        return 0
+
+    result = (bfs(graph, args.start, args.goal, args.step_free) if args.hops
+              else dijkstra(graph, args.start, args.goal, args.step_free))
+
+    if result is None:
+        print("no route found" + (" with step-free paths" if args.step_free else ""),
+              file=sys.stderr)
+        return 1
+
+    cost, path = result
+    print(render(graph, path, cost, "legs" if args.hops else "minutes"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">bash</span>
+        <pre><code>python -m campusnav.cli route B01 B06
+python -m campusnav.cli route B01 B06 --step-free
+python -m campusnav.cli route B01 B06 --hops
+python -m campusnav.cli find ash
+python -m pytest -q</code></pre>
+      </div>
+
+      <h3>The questions you will be asked</h3>
+      <p>Write the answers into your report before the viva, not during it.</p>
+      <ul>
+        <li><strong>Why not BFS everywhere?</strong> Because it optimises hops, not time. Show the CLI output where
+          the two disagree.</li>
+        <li><strong>Why not A*?</strong> A* needs a heuristic (straight-line distance) that must be admissible. You
+          have lat/lon, so it is possible — say what it would buy and what it would cost you in correctness proof.</li>
+        <li><strong>What happens with a negative edge?</strong> Dijkstra breaks subtly rather than loudly. The
+          <code>add_path</code> guard is why it cannot happen here; Bellman-Ford is the alternative.</li>
+        <li><strong>Why a trie over a sorted list?</strong> Be honest: for 500 names, <code>bisect</code> is fine and
+          simpler. The trie wins on prefix independence and on memory-sharing of common prefixes — and it is what the
+          module assesses.</li>
+        <li><strong>Is your top-k actually faster?</strong> Point at the table, including the row where it is not.</li>
+      </ul>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> A fresh checkout plus <code>pip install -e .</code> (or a two-line README) runs
+          all five commands above with sensible output, and <code>pytest</code> is green. Your README has the
+          benchmark table, the complexity table, and the two routes that disagree between BFS and Dijkstra.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>A* with a real heuristic.</strong> Use the haversine distance from the lat/lon columns, prove the
+          heuristic is admissible, and show the node-expansion count dropping. Count expansions, not just time.</li>
+        <li><strong>Union-find for accessibility islands.</strong> Precompute which locations are reachable step-free
+          from each other and answer those queries in near O(1) — a second structure solving the same problem at a
+          different time/memory trade-off.</li>
+        <li><strong>Many-to-many routes.</strong> One-to-all Dijkstra (stop when the heap empties) versus running
+          one-to-one per pair. Measure both and explain the crossover.</li>
+        <li><strong>Fuzzy autocomplete.</strong> Allow one edit (Levenshtein ≤ 1) and keep the prefix walk fast. This
+          is a genuine algorithm design problem, not a library call.</li>
+        <li><strong>Persist the trie.</strong> Serialise it to JSON and compare cold-load time against rebuilding from
+          CSV, for 500 and 50,000 names.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Correctness</td><td>25%</td><td>BFS and Dijkstra both correct, including step-free mode; costs verified against returned paths.</td></tr>
+          <tr><td>Structure choice</td><td>25%</td><td>Adjacency dict, deque, heap and trie each justified against an alternative you rejected.</td></tr>
+          <tr><td>Complexity analysis</td><td>20%</td><td>Derivations, not just labels; measured growth compared with predicted growth.</td></tr>
+          <tr><td>Evidence</td><td>20%</td><td>Benchmark tables with repeats and medians, plus one result that did not match the theory and your explanation.</td></tr>
+          <tr><td>Engineering</td><td>10%</td><td>Typed module boundaries, tests with invariants, CLI that a marker can run.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Quoting textbook complexities next to timings that contradict them, with no
+          comment. At small n, constants dominate and the log factors vanish. State that, show the larger-n table, and
+          you have demonstrated more understanding than a table of big-O labels ever does.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="django.html">
+        <span class="dir">Previous walkthrough</span>
+        ← Django Capstone
+      </a>
+      <a class="next" href="dsa-cache.html">
+        <span class="dir">Next in series</span>
+        Cachewright · caches →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Data Structures &amp; Algorithms Capstone.</span>
+  <span>Python standard library · graphs · heaps · tries · benchmarks</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

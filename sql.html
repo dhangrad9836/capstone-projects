@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL Capstone — Lantern Library schema and analytics walkthrough</title>
+<meta name="description" content="A step-by-step SQL capstone on PostgreSQL: design a normalized library schema, seed it, then write joins, aggregates, window functions, recursive CTEs and read query plans.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="sql">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span>SQL Capstone
+    </div>
+
+    <p class="tag intermediate">8 steps · Intermediate</p>
+    <h1>Lantern Library: a SQL capstone</h1>
+    <p class="lede">
+      You will design and populate a lending-library database on PostgreSQL, then answer the questions a real
+      librarian asks: what is on the shelf, what is overdue, which titles earn their shelf space, and who keeps
+      coming back. The SQL moves from plain joins to window functions, a recursive CTE, and finally a query plan
+      you can read and defend.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Schema + query pack + plan analysis</span></li>
+      <li><span class="label">Stack</span><span class="value">PostgreSQL 15+ · psql</span></li>
+      <li><span class="label">Time</span><span class="value">12–18 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">SELECT, WHERE, GROUP BY; comfort with a terminal</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">The domain</h2>
+    <div class="tree" aria-label="Entity relationship overview">
+authors ──< book_authors >── books ──< copies >── loans >── members
+                                │                  │
+                             categories          fines
+
+One row per decision:
+  authors      a person who wrote something
+  books        a title (the thing you catalogue)
+  copies       a physical object on a shelf (the thing you lend)
+  loans        one borrowing event of one copy by one member
+  fines        money owed because a loan came back late
+
+The books/copies split is the most important decision on this page.
+You lend copies, not titles. A library with three copies of one title has
+one row in `books` and three rows in `copies`.
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Model the domain before you write a single CREATE TABLE</h2>
+      </div>
+
+      <p>
+        Start by writing down the nouns and the questions. Nouns become tables; questions become the queries that
+        decide your keys and indexes. A capstone schema is judged on whether it can answer the questions
+        <em>without</em> duplicating data, so name the questions first:
+      </p>
+
+      <ol>
+        <li>Which copies are available right now, and where are they?</li>
+        <li>Which loans are overdue today, and how much is owed?</li>
+        <li>Which titles are borrowed most per category?</li>
+        <li>How does monthly circulation compare to the previous month?</li>
+        <li>Which members borrowed in three consecutive months (retention)?</li>
+      </ol>
+
+      <p>Then normalise. Walk each table and ask "does this column depend on the key, the whole key, and nothing but the key?"</p>
+
+      <table>
+        <thead><tr><th>Table</th><th>Key</th><th>Why it exists separately</th></tr></thead>
+        <tbody>
+          <tr><td><code>authors</code></td><td><code>author_id</code></td><td>A person can write many books; storing the name on every book repeats it and lets it drift.</td></tr>
+          <tr><td><code>books</code></td><td><code>book_id</code></td><td>Title-level facts: ISBN, publication year, category.</td></tr>
+          <tr><td><code>book_authors</code></td><td><code>(book_id, author_id)</code></td><td>Many-to-many. A composite key prevents the same author being attached twice.</td></tr>
+          <tr><td><code>copies</code></td><td><code>copy_id</code></td><td>Copy-level facts: barcode, shelf, condition. This is what a loan points at.</td></tr>
+          <tr><td><code>members</code></td><td><code>member_id</code></td><td>Who may borrow, and their status.</td></tr>
+          <tr><td><code>loans</code></td><td><code>loan_id</code></td><td>One borrowing event with dates. Never overwrite: history is the point.</td></tr>
+          <tr><td><code>fines</code></td><td><code>fine_id</code></td><td>Money owed, one row per loan, with a paid flag.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note">
+        <p><strong>Why not one <code>loans</code> table with the book title in it?</strong> Because titles change
+          (new editions), and because you would then have no way to record that the library owns four copies. The
+          copy/loan split is what lets you answer "is this on the shelf?" with a query instead of an argument.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> You can draw the seven tables and every arrow on paper, and you can state
+          which question each index in step 8 will serve. No SQL yet — this is the step students skip and regret at
+          step 6, when a window function needs a column that was never stored.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Write the DDL with real constraints</h2>
+      </div>
+
+      <p>
+        Constraints are the cheapest correctness you will ever buy. A <code>CHECK</code> that says
+        <code>due_at &gt; loaned_at</code> removes a whole class of nonsense rows, and a
+        <code>FOREIGN KEY</code> stops a loan pointing at a copy that does not exist.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/01_schema.sql</span>
+        <pre><code>DROP SCHEMA IF EXISTS library CASCADE;
+CREATE SCHEMA library;
+SET search_path TO library, public;
+
+CREATE TABLE categories (
+    category_id   integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name          text NOT NULL UNIQUE,
+    shelf_zone    text NOT NULL
+);
+
+CREATE TABLE authors (
+    author_id     integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    full_name     text NOT NULL,
+    country       char(2),
+    CONSTRAINT author_name_unique UNIQUE (full_name)
+);
+
+CREATE TABLE books (
+    book_id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title         text NOT NULL,
+    isbn13        char(13) UNIQUE,
+    published_on  date NOT NULL,
+    category_id   integer NOT NULL REFERENCES categories (category_id),
+    CONSTRAINT isbn_digits CHECK (isbn13 IS NULL OR isbn13 ~ '^[0-9]{13}$'),
+    CONSTRAINT published_sane CHECK (published_on &gt; DATE '1500-01-01')
+);
+
+CREATE TABLE book_authors (
+    book_id       integer NOT NULL REFERENCES books (book_id) ON DELETE CASCADE,
+    author_id     integer NOT NULL REFERENCES authors (author_id) ON DELETE RESTRICT,
+    role          text NOT NULL DEFAULT 'author'
+                  CHECK (role IN ('author', 'editor', 'translator')),
+    PRIMARY KEY (book_id, author_id, role)
+);
+
+CREATE TABLE copies (
+    copy_id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    book_id       integer NOT NULL REFERENCES books (book_id) ON DELETE RESTRICT,
+    barcode       text NOT NULL UNIQUE,
+    shelf         text NOT NULL,
+    condition     text NOT NULL DEFAULT 'good'
+                  CHECK (condition IN ('new', 'good', 'worn', 'repair')),
+    acquired_on   date NOT NULL DEFAULT current_date
+);
+
+CREATE TABLE members (
+    member_id     integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    full_name     text NOT NULL,
+    email         text NOT NULL UNIQUE,
+    joined_on     date NOT NULL,
+    status        text NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'suspended', 'closed')),
+    CONSTRAINT email_shape CHECK (email LIKE '%_@_%._%')
+);
+
+CREATE TABLE loans (
+    loan_id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    copy_id       integer NOT NULL REFERENCES copies (copy_id),
+    member_id     integer NOT NULL REFERENCES members (member_id),
+    loaned_at     timestamptz NOT NULL,
+    due_at        timestamptz NOT NULL,
+    returned_at   timestamptz,
+    CONSTRAINT due_after_loan CHECK (due_at &gt; loaned_at),
+    CONSTRAINT returned_after_loan CHECK (returned_at IS NULL OR returned_at &gt;= loaned_at)
+);
+
+CREATE TABLE fines (
+    fine_id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    loan_id       integer NOT NULL UNIQUE REFERENCES loans (loan_id) ON DELETE CASCADE,
+    amount_cents  integer NOT NULL CHECK (amount_cents &gt;= 0),
+    assessed_on   date NOT NULL DEFAULT current_date,
+    paid_on       date,
+    CONSTRAINT paid_not_before_assessed CHECK (paid_on IS NULL OR paid_on &gt;= assessed_on)
+);
+
+-- A copy cannot be on loan twice at the same time.
+-- btree_gist lets an equality column (copy_id) participate in a range exclusion.
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+ALTER TABLE loans
+    ADD CONSTRAINT one_open_loan_per_copy
+    EXCLUDE USING gist (
+        copy_id WITH =,
+        tstzrange(loaned_at, coalesce(returned_at, 'infinity'::timestamptz)) WITH &amp;&amp;
+    );</code></pre>
+      </div>
+
+      <p>
+        That exclusion constraint is the star of the DDL. A plain <code>UNIQUE</code> cannot express "this copy
+        may have many loans, but their time ranges may not overlap". The GiST exclusion constraint can, and it
+        rejects a double-lending bug at the database level rather than relying on application code.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>psql -f sql/01_schema.sql</code> runs with no errors, then
+          <code>\dt library.*</code> lists seven tables. Try inserting a loan with <code>due_at</code> before
+          <code>loaned_at</code> and confirm PostgreSQL refuses it.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Seed a year of realistic data with SQL</h2>
+      </div>
+
+      <p>
+        Generate the data in SQL, not in a spreadsheet and not by hand. <code>generate_series</code> makes
+        reproducible volume, and <code>random()</code> with a fixed seed behaviour gives you a dataset you can
+        regenerate identically. You need enough rows for a window function to be interesting: aim for ~400 loans
+        across 12 months.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/02_seed.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+INSERT INTO categories (name, shelf_zone) VALUES
+    ('Computer Science', 'A'), ('Mathematics', 'B'), ('History', 'C'),
+    ('Fiction', 'D'), ('Data Engineering', 'E');
+
+INSERT INTO authors (full_name, country) VALUES
+    ('Ada Okafor', 'NG'), ('Mira Lindqvist', 'SE'), ('Tomas Reyes', 'MX'),
+    ('Priya Raghunathan', 'IN'), ('Jonas Weber', 'DE'), ('Hana Sato', 'JP'),
+    ('Elena Duarte', 'PT'), ('Samuel Adeyemi', 'NG');
+
+-- Eight titles, each with one or two authors, four copies per title.
+INSERT INTO books (title, isbn13, published_on, category_id)
+SELECT t.title, t.isbn, t.published, c.category_id
+FROM (VALUES
+    ('Algorithms in Practice',      '9780000000001', DATE '2019-04-02', 'Computer Science'),
+    ('The Query Planner',           '9780000000002', DATE '2021-09-15', 'Data Engineering'),
+    ('Pipelines at Scale',          '9780000000003', DATE '2023-01-20', 'Data Engineering'),
+    ('Linear Algebra Revisited',    '9780000000004', DATE '2016-06-11', 'Mathematics'),
+    ('A Short History of Maps',     '9780000000005', DATE '2012-11-01', 'History'),
+    ('The Lantern Keeper',          '9780000000006', DATE '2020-02-29', 'Fiction'),
+    ('Databases Without Tears',     '9780000000007', DATE '2018-08-07', 'Computer Science'),
+    ('Notes on Probability',        '9780000000008', DATE '2022-03-30', 'Mathematics')
+) AS t(title, isbn, published, cat)
+JOIN categories c ON c.name = t.cat;
+
+INSERT INTO book_authors (book_id, author_id, role)
+SELECT b.book_id, a.author_id, 'author'
+FROM books b
+JOIN authors a ON (
+    (b.title = 'Algorithms in Practice'   AND a.full_name = 'Ada Okafor') OR
+    (b.title = 'The Query Planner'        AND a.full_name = 'Priya Raghunathan') OR
+    (b.title = 'Pipelines at Scale'       AND a.full_name IN ('Priya Raghunathan', 'Jonas Weber')) OR
+    (b.title = 'Linear Algebra Revisited' AND a.full_name = 'Mira Lindqvist') OR
+    (b.title = 'A Short History of Maps'  AND a.full_name = 'Tomas Reyes') OR
+    (b.title = 'The Lantern Keeper'       AND a.full_name = 'Hana Sato') OR
+    (b.title = 'Databases Without Tears'  AND a.full_name = 'Elena Duarte') OR
+    (b.title = 'Notes on Probability'     AND a.full_name = 'Samuel Adeyemi')
+);
+
+-- Four copies per title, barcodes deterministic so re-runs are recognisable.
+INSERT INTO copies (book_id, barcode, shelf, condition)
+SELECT b.book_id,
+       'LAN-' || lpad(b.book_id::text, 3, '0') || '-' || lpad(n::text, 2, '0'),
+       coalesce(c.shelf_zone, 'Z') || lpad((b.book_id % 9 + 1)::text, 2, '0'),
+       (ARRAY['new', 'good', 'worn'])[1 + (b.book_id + n) % 3]
+FROM books b
+JOIN categories c ON c.category_id = b.category_id
+CROSS JOIN generate_series(1, 4) AS n;
+
+INSERT INTO members (full_name, email, joined_on, status)
+SELECT 'Member ' || n,
+       'member' || n || '@example.edu',
+       DATE '2025-01-01' + (n % 300),
+       CASE WHEN n % 23 = 0 THEN 'suspended' ELSE 'active' END
+FROM generate_series(1, 60) AS n;
+
+-- ~400 loans spread over 12 months. 70% are returned; some are overdue.
+INSERT INTO loans (copy_id, member_id, loaned_at, due_at, returned_at)
+SELECT c.copy_id,
+       1 + (n * 7) % 60                                   AS member_id,
+       ts                                                 AS loaned_at,
+       ts + interval '14 days'                            AS due_at,
+       CASE WHEN n % 10 &lt; 7 THEN ts + interval '10 days' + (n % 9) * interval '1 day'
+            ELSE NULL END                                 AS returned_at
+FROM generate_series(1, 400) AS n
+JOIN LATERAL (
+    SELECT (DATE '2026-01-01' + (n % 365))::timestamptz
+           + (n * 37 % 24) * interval '1 hour' AS ts
+) t ON true
+JOIN LATERAL (
+    SELECT copy_id FROM copies ORDER BY copy_id OFFSET (n * 3) % 32 LIMIT 1
+) c ON true
+WHERE NOT EXISTS (
+    -- keep the exclusion constraint happy: skip a copy/time pair that is already open
+    SELECT 1 FROM loans l
+    WHERE l.copy_id = c.copy_id
+      AND tstzrange(l.loaned_at, coalesce(l.returned_at, 'infinity'::timestamptz))
+          &amp;&amp; tstzrange(ts, coalesce(CASE WHEN n % 10 &lt; 7
+                    THEN ts + interval '10 days' + (n % 9) * interval '1 day' END,
+                    'infinity'::timestamptz))
+);
+
+INSERT INTO fines (loan_id, amount_cents, assessed_on, paid_on)
+SELECT l.loan_id,
+       50 * GREATEST(1, (l.returned_at::date - l.due_at::date)),
+       l.returned_at::date,
+       CASE WHEN l.loan_id % 3 = 0 THEN l.returned_at::date + 5 END
+FROM loans l
+WHERE l.returned_at IS NOT NULL
+  AND l.returned_at &gt; l.due_at;
+
+ANALYZE;</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>Seeding is a skill.</strong> Notice how the generated data contains the exact situations your
+          queries must handle: open loans, overdue loans, fines paid and unpaid, and a member who is suspended.
+          A seed that only contains tidy data produces queries that only work on tidy data.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>SELECT count(*) FROM loans;</code> returns several hundred rows,
+          <code>SELECT count(*) FROM loans WHERE returned_at IS NULL;</code> is non-zero, and
+          <code>SELECT count(*) FROM fines;</code> is non-zero. If the loan insert inserted nothing, your
+          <code>NOT EXISTS</code> overlap guard is rejecting everything — check the timestamps.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Joins: what is on the shelf, what is out</h2>
+      </div>
+
+      <p>
+        The first real question is the one a librarian asks at the desk. "Is this available?" is not a property of
+        the book; it is the absence of an open loan for any of its copies. That makes it an
+        <strong>anti-join</strong>, and anti-joins are where <code>LEFT JOIN … IS NULL</code> and
+        <code>NOT EXISTS</code> differ in both readability and, sometimes, plan.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/03_availability.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+-- 1. Every copy with its title and category, and whether it is currently out.
+SELECT  b.title,
+        c.barcode,
+        c.shelf,
+        c.condition,
+        (l.loan_id IS NOT NULL) AS on_loan
+FROM copies c
+JOIN books b            ON b.book_id = c.book_id
+LEFT JOIN loans l       ON l.copy_id = c.copy_id AND l.returned_at IS NULL
+ORDER BY b.title, c.barcode;
+
+-- 2. Titles with at least one copy available, and how many.
+SELECT  b.title,
+        count(*)                                        AS total_copies,
+        count(*) FILTER (WHERE l.loan_id IS NULL)        AS available_copies
+FROM copies c
+JOIN books b      ON b.book_id = c.book_id
+LEFT JOIN loans l ON l.copy_id = c.copy_id AND l.returned_at IS NULL
+GROUP BY b.book_id, b.title
+HAVING count(*) FILTER (WHERE l.loan_id IS NULL) &gt; 0
+ORDER BY available_copies DESC, b.title;
+
+-- 3. NOT EXISTS form: titles with zero available copies.
+--    Equivalent to HAVING ... = 0 above, but reads as "there is no copy free".
+SELECT b.title
+FROM books b
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM copies c
+    WHERE c.book_id = b.book_id
+      AND NOT EXISTS (
+          SELECT 1 FROM loans l
+          WHERE l.copy_id = c.copy_id AND l.returned_at IS NULL
+      )
+)
+ORDER BY b.title;
+
+-- 4. Overdue loans right now, with days late and money owed.
+SELECT  m.full_name,
+        b.title,
+        l.due_at::date,
+        (current_date - l.due_at::date)                       AS days_late,
+        coalesce(f.amount_cents, 0) / 100.0                    AS fine_amount,
+        (f.paid_on IS NOT NULL)                                AS fine_paid
+FROM loans l
+JOIN copies c  ON c.copy_id = l.copy_id
+JOIN books b   ON b.book_id = c.book_id
+JOIN members m ON m.member_id = l.member_id
+LEFT JOIN fines f ON f.loan_id = l.loan_id
+WHERE l.returned_at IS NULL
+  AND l.due_at &lt; now()
+ORDER BY days_late DESC;</code></pre>
+      </div>
+
+      <p>
+        Query 1 has a subtle trap worth understanding: the <code>l.returned_at IS NULL</code> condition belongs in
+        the <code>ON</code> clause, not the <code>WHERE</code> clause. In <code>WHERE</code> it would turn the
+        outer join back into an inner join, silently dropping every available copy — the exact opposite of what the
+        query is for. If a <code>LEFT JOIN</code> ever returns fewer rows than the left table has, look for a
+        <code>WHERE</code> condition on the right table.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>total_copies</code> should be 4 for every title in query 2. If it is
+          not, your join is fanning out — probably because a copy has more than one open loan, which the exclusion
+          constraint should have prevented.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — Aggregates: circulation, categories, and honest denominators</h2>
+      </div>
+
+      <p>
+        <code>GROUP BY</code> is easy; choosing the denominator is not. "Average loans per title" changes
+        completely depending on whether titles with zero loans are included. Decide, then say so in a comment —
+        an examiner will ask.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/04_aggregates.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+-- 1. Monthly circulation: loans started, returned, and how late they came back.
+SELECT  date_trunc('month', loaned_at)::date            AS month,
+        count(*)                                        AS loans_started,
+        count(returned_at)                              AS returned,
+        count(*) - count(returned_at)                   AS still_out,
+        round(avg(extract(epoch FROM returned_at - due_at) / 86400.0)
+              FILTER (WHERE returned_at IS NOT NULL), 2) AS avg_days_vs_due
+FROM loans
+GROUP BY 1
+ORDER BY 1;
+
+-- 2. Top titles per category by loans, counting only returned-or-open loans once.
+WITH title_loans AS (
+    SELECT b.book_id, b.title, cat.name AS category, count(l.loan_id) AS loans
+    FROM books b
+    JOIN categories cat ON cat.category_id = b.category_id
+    JOIN copies c       ON c.book_id = b.book_id
+    LEFT JOIN loans l   ON l.copy_id = c.copy_id
+    GROUP BY b.book_id, b.title, cat.name
+)
+SELECT category, title, loans
+FROM title_loans
+ORDER BY category, loans DESC, title;
+
+-- 3. Category performance, including books that were never borrowed.
+--    LEFT JOIN from categories so a zero stays a zero instead of vanishing.
+SELECT  cat.name,
+        count(DISTINCT b.book_id)                       AS titles,
+        count(l.loan_id)                                AS total_loans,
+        round(count(l.loan_id)::numeric / count(DISTINCT b.book_id), 2)
+                                                        AS loans_per_title,
+        round(100.0 * count(*) FILTER (WHERE l.returned_at IS NULL)
+              / nullif(count(l.loan_id), 0), 1)         AS pct_still_out
+FROM categories cat
+LEFT JOIN books b  ON b.category_id = cat.category_id
+LEFT JOIN copies c ON c.book_id = b.book_id
+LEFT JOIN loans l  ON l.copy_id = c.copy_id
+GROUP BY cat.name
+ORDER BY total_loans DESC;
+
+-- 4. Member borrowing summary with paid/unpaid fines.
+SELECT  m.member_id, m.full_name, m.status,
+        count(l.loan_id)                                AS loans,
+        count(l.returned_at)                            AS returned,
+        coalesce(sum(f.amount_cents) FILTER (WHERE f.paid_on IS NULL), 0) / 100.0 AS unpaid,
+        coalesce(sum(f.amount_cents), 0) / 100.0        AS total_fined
+FROM members m
+LEFT JOIN loans l ON l.member_id = m.member_id
+LEFT JOIN fines f ON f.loan_id = l.loan_id
+GROUP BY m.member_id, m.full_name, m.status
+ORDER BY unpaid DESC, loans DESC;</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>The <code>nullif</code> habit.</strong> <code>count(x) / count(y)</code> raises a division-by-zero
+          error when the denominator is zero, but <code>/ nullif(count(y), 0)</code> returns <code>NULL</code>
+          instead — and <code>NULL</code> is the honest answer for "no data". Use it in every ratio you write.</p>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> In query 3, <code>total_loans</code> across all categories equals
+          <code>SELECT count(*) FROM loans;</code>. If the sum is larger, a title with multiple authors is being
+          counted once per author — the classic fan-out trap from joining across a many-to-many table.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Window functions: ranking, running totals, month-over-month</h2>
+      </div>
+
+      <p>
+        A window function computes across a set of rows <em>without collapsing them</em>. That is the difference
+        between "the category's total" (aggregate) and "each title, with its rank inside the category"
+        (window). Three patterns cover most analytics work: <code>ROW_NUMBER/RANK</code> with
+        <code>PARTITION BY</code>, cumulative sums with a frame, and <code>LAG</code> for change over time.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/05_windows.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+-- 1. Top 2 borrowed titles per category. The CTE exists because you cannot
+--    filter on a window function in the same WHERE/SELECT level.
+WITH ranked AS (
+    SELECT  cat.name AS category,
+            b.title,
+            count(l.loan_id)                                   AS loans,
+            RANK() OVER (PARTITION BY cat.name ORDER BY count(l.loan_id) DESC) AS rnk,
+            count(*) OVER (PARTITION BY cat.name)              AS titles_in_category
+    FROM categories cat
+    JOIN books b  ON b.category_id = cat.category_id
+    JOIN copies c ON c.book_id = b.book_id
+    LEFT JOIN loans l ON l.copy_id = c.copy_id
+    GROUP BY cat.name, b.title
+)
+SELECT category, title, loans, rnk, titles_in_category
+FROM ranked
+WHERE rnk &lt;= 2
+ORDER BY category, rnk;
+
+-- 2. Monthly circulation with a running total and a month-over-month change.
+SELECT  month,
+        loans,
+        sum(loans) OVER (ORDER BY month ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total,
+        loans - lag(loans) OVER (ORDER BY month)                 AS change_vs_prev,
+        round(100.0 * (loans - lag(loans) OVER (ORDER BY month))
+              / nullif(lag(loans) OVER (ORDER BY month), 0), 1)  AS pct_change
+FROM (
+    SELECT date_trunc('month', loaned_at)::date AS month, count(*) AS loans
+    FROM loans GROUP BY 1
+) monthly
+ORDER BY month;
+
+-- 3. Member activity: loans, share of that member's total, and their busiest month.
+WITH per_member_month AS (
+    SELECT m.member_id,
+           m.full_name,
+           date_trunc('month', l.loaned_at)::date AS month,
+           count(*) AS loans
+    FROM members m
+    JOIN loans l ON l.member_id = m.member_id
+    GROUP BY 1, 2, 3
+)
+SELECT  full_name,
+        month,
+        loans,
+        sum(loans) OVER (PARTITION BY member_id)                         AS member_total,
+        round(100.0 * loans / sum(loans) OVER (PARTITION BY member_id), 1) AS pct_of_member,
+        ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY loans DESC, month) AS month_rank
+FROM per_member_month
+ORDER BY member_total DESC, month;</code></pre>
+      </div>
+
+      <p>
+        <code>RANK()</code> versus <code>ROW_NUMBER()</code>: ranks tie (two titles on 9 loans both get rank 2,
+        the next gets 4), row numbers do not (they break ties arbitrarily). For "top 2 titles" use
+        <code>ROW_NUMBER</code> so you get a stable count; for "who is tied" use <code>RANK</code>. Say which you
+        chose and why — that sentence is worth marks.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> In query 2, the last <code>running_total</code> must equal
+          <code>SELECT count(*) FROM loans;</code>, and the first row's <code>change_vs_prev</code> is
+          <code>NULL</code> (there is no previous month — that is correct, not a bug).</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — A recursive CTE for the fine ladder, and a retention query</h2>
+      </div>
+
+      <p>
+        Recursive CTEs are for hierarchies and for generating rows that depend on earlier rows. Both appear here:
+        the fine ladder needs one row per overdue day, and retention needs consecutive months, which is a
+        self-join pattern rather than recursion. Learn both; know which is which.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/06_recursive.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+-- 1. Fine ladder: for each open overdue loan, generate a row per late day,
+--    with the daily charge and the running amount owed.
+WITH RECURSIVE overdue AS (
+    SELECT loan_id, copy_id, member_id, due_at::date AS due_date,
+           (current_date - due_at::date) AS days_late
+    FROM loans
+    WHERE returned_at IS NULL AND due_at &lt; now()
+),
+ladder AS (
+    -- anchor: day 1 late
+    SELECT loan_id, member_id, due_date, 1 AS day_no
+    FROM overdue
+    WHERE days_late &gt;= 1
+
+    UNION ALL
+
+    -- recursive step: one more day, until we reach today
+    SELECT l.loan_id, l.member_id, l.due_date, l.day_no + 1
+    FROM ladder l
+    JOIN overdue o ON o.loan_id = l.loan_id
+    WHERE l.day_no &lt; o.days_late
+)
+SELECT  loan_id,
+        member_id,
+        due_date,
+        day_no,
+        CASE WHEN day_no &lt;= 3 THEN 0
+             WHEN day_no &lt;= 14 THEN 50 * (day_no - 3)
+             ELSE 550 + 100 * (day_no - 14)
+        END                                              AS running_fine_cents
+FROM ladder
+ORDER BY loan_id, day_no;
+
+-- 2. Escalation summary: the amount owed today per loan, computed from the ladder.
+WITH RECURSIVE overdue AS (
+    SELECT loan_id, due_at::date AS due_date, (current_date - due_at::date) AS days_late
+    FROM loans WHERE returned_at IS NULL AND due_at &lt; now()
+),
+ladder AS (
+    SELECT loan_id, due_date, 1 AS day_no FROM overdue WHERE days_late &gt;= 1
+    UNION ALL
+    SELECT l.loan_id, l.due_date, l.day_no + 1
+    FROM ladder l JOIN overdue o ON o.loan_id = l.loan_id
+    WHERE l.day_no &lt; o.days_late
+)
+SELECT  o.loan_id,
+        o.days_late,
+        max(l.running_fine_cents) AS fine_cents_due
+FROM (
+    SELECT loan_id, day_no,
+           CASE WHEN day_no &lt;= 3 THEN 0
+                WHEN day_no &lt;= 14 THEN 50 * (day_no - 3)
+                ELSE 550 + 100 * (day_no - 14) END AS running_fine_cents
+    FROM ladder
+) l
+JOIN overdue o ON o.loan_id = l.loan_id
+GROUP BY o.loan_id, o.days_late
+ORDER BY fine_cents_due DESC;
+
+-- 3. Retention: members who borrowed in three consecutive months.
+WITH member_months AS (
+    SELECT DISTINCT member_id, date_trunc('month', loaned_at)::date AS month
+    FROM loans
+),
+runs AS (
+    SELECT member_id, month,
+           month - (ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY month)
+                    * interval '1 month')::date AS grp
+    FROM member_months
+)
+SELECT member_id, min(month) AS streak_start, max(month) AS streak_end, count(*) AS months_in_streak
+FROM runs
+GROUP BY member_id, grp
+HAVING count(*) &gt;= 3
+ORDER BY months_in_streak DESC, member_id;</code></pre>
+      </div>
+
+      <p>
+        Query 3 is the "gaps and islands" trick: subtracting a row number from a date collapses consecutive
+        months into a constant group value. It is worth understanding properly — it turns "consecutive" from a
+        procedural loop into a single grouping, and it is the kind of thing an interviewer asks about.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Query 1 returns no rows if nothing is overdue — that is a valid result, not
+          a broken query. To force data, run
+          <code>UPDATE loans SET due_at = now() - interval '20 days' WHERE loan_id = (SELECT min(loan_id) FROM loans WHERE returned_at IS NULL);</code>
+          and check that the ladder reaches day 20 with a fine of 1150 cents.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — Indexes, EXPLAIN ANALYZE, and an honest performance claim</h2>
+      </div>
+
+      <p>
+        Then prove it. Add the indexes the queries need, then compare plans before and after with
+        <code>EXPLAIN (ANALYZE, BUFFERS)</code>. On a 400-row table PostgreSQL will often prefer a sequential scan
+        even with an index — that is the correct choice, not a failure. So scale the table up until the index
+        matters, and report both numbers.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/07_indexes.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+-- Support "what is out right now": partial index keeps only open loans.
+CREATE INDEX loans_open_by_copy
+    ON loans (copy_id)
+    WHERE returned_at IS NULL;
+
+-- Support the overdue report and the fine ladder.
+CREATE INDEX loans_due_open
+    ON loans (due_at)
+    WHERE returned_at IS NULL;
+
+-- Support member history and the retention query.
+CREATE INDEX loans_member_loaned_at
+    ON loans (member_id, loaned_at DESC);
+
+-- Support joins from copies to books and title search.
+CREATE INDEX copies_book_id ON copies (book_id);
+CREATE INDEX books_category ON books (category_id);
+
+-- Covering index for the "available copies" query: the index already has the
+-- columns the query needs, so PostgreSQL can skip the heap fetch.
+CREATE INDEX copies_availability
+    ON copies (book_id) INCLUDE (barcode, shelf, condition);
+
+-- Unpaid fines are the only ones a librarian chases.
+CREATE INDEX fines_unpaid ON fines (loan_id) WHERE paid_on IS NULL;
+
+ANALYZE;</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">sql — plan comparison</span>
+        <pre><code>-- Scale up so the planner has a reason to use the index.
+INSERT INTO loans (copy_id, member_id, loaned_at, due_at, returned_at)
+SELECT c.copy_id,
+       1 + (n * 13) % 60,
+       (DATE '2025-01-01' + (n % 500))::timestamptz,
+       (DATE '2025-01-15' + (n % 500))::timestamptz,
+       (DATE '2025-01-14' + (n % 500))::timestamptz
+FROM generate_series(1, 200000) AS n
+JOIN LATERAL (SELECT copy_id FROM copies ORDER BY copy_id OFFSET (n % 32) LIMIT 1) c ON true;
+ANALYZE loans;
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT m.full_name, b.title, l.due_at
+FROM loans l
+JOIN copies c  ON c.copy_id = l.copy_id
+JOIN books b   ON b.book_id = c.book_id
+JOIN members m ON m.member_id = l.member_id
+WHERE l.returned_at IS NULL AND l.due_at &lt; now();
+
+-- Expect: Index Scan using loans_due_open, then nested loops into copies/books/members.
+-- Read these numbers in the output:
+--   rows=         estimated rows vs actual rows (a big gap means stale statistics)
+--   Index Cond:   your predicate was pushed into the index
+--   Filter:       rows were fetched then thrown away (a candidate for a better index)
+--   Buffers:      shared hit = cached pages, read = disk pages
+
+-- Drop the partial index and rerun to see the difference.
+DROP INDEX loans_due_open;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT count(*) FROM loans WHERE returned_at IS NULL AND due_at &lt; now();</code></pre>
+      </div>
+
+      <p>Finally, wrap the two most-reused reports as views, and one as a materialized view:</p>
+
+      <div class="code">
+        <span class="code-lang">sql — sql/08_views.sql</span>
+        <pre><code>SET search_path TO library, public;
+
+CREATE OR REPLACE VIEW v_available_copies AS
+SELECT b.book_id, b.title, cat.name AS category,
+       c.copy_id, c.barcode, c.shelf, c.condition
+FROM copies c
+JOIN books b        ON b.book_id = c.book_id
+JOIN categories cat ON cat.category_id = b.category_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM loans l WHERE l.copy_id = c.copy_id AND l.returned_at IS NULL
+);
+
+CREATE OR REPLACE VIEW v_overdue AS
+SELECT l.loan_id, m.full_name, b.title, l.due_at::date AS due_date,
+       current_date - l.due_at::date AS days_late,
+       coalesce(f.amount_cents, 0) / 100.0 AS fine_due
+FROM loans l
+JOIN copies c  ON c.copy_id = l.copy_id
+JOIN books b   ON b.book_id = c.book_id
+JOIN members m ON m.member_id = l.member_id
+LEFT JOIN fines f ON f.loan_id = l.loan_id AND f.paid_on IS NULL
+WHERE l.returned_at IS NULL AND l.due_at &lt; now();
+
+-- Materialized: monthly circulation is expensive and used by the dashboard.
+CREATE MATERIALIZED VIEW mv_monthly_circulation AS
+SELECT date_trunc('month', loaned_at)::date AS month,
+       count(*)                             AS loans_started,
+       count(returned_at)                   AS returned,
+       count(*) - count(returned_at)        AS still_out
+FROM loans
+GROUP BY 1
+ORDER BY 1;
+
+CREATE UNIQUE INDEX mv_monthly_circulation_month ON mv_monthly_circulation (month);
+
+-- Concurrent refresh keeps readers unblocked, which is why the unique index matters.
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv_monthly_circulation;</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> You have a before/after plan pair for at least one query with timings, and you
+          can name the node PostgreSQL chose in each. <code>SELECT * FROM v_overdue;</code> returns the same rows as
+          the step 4 query. Write the two timings into your README — a performance claim without a number is a
+          guess.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>A trigger, with a reason.</strong> Assess a fine automatically when a late return is recorded.
+          Then argue in the README why a trigger is or is not the right place for that rule.</li>
+        <li><strong>Reservations.</strong> Add a waiting list per title with a queue position, and write the query
+          that tells a member where they stand. This changes your schema — the real test.</li>
+        <li><strong>Table partitioning.</strong> Partition <code>loans</code> by year and show a query that touches
+          only one partition in its plan.</li>
+        <li><strong>pg_stat_statements.</strong> Install it, capture the five most expensive statements in a
+          workload script, and optimise the worst one.</li>
+        <li><strong>Data-quality suite in SQL only.</strong> A file of queries that each return zero rows when the
+          database is healthy (orphans, overlapping loans, negative fines, future loan dates).</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Schema design</td><td>25%</td><td>Normalized to at least 3NF, keys and constraints justified, exclusion constraint understood.</td></tr>
+          <tr><td>Query correctness</td><td>25%</td><td>Join semantics right (ON vs WHERE), denominators chosen deliberately, fan-out avoided.</td></tr>
+          <tr><td>Advanced SQL</td><td>20%</td><td>Window functions and recursive CTE used where they are the natural tool, not to show off.</td></tr>
+          <tr><td>Performance</td><td>20%</td><td>Before/after plans at realistic scale, index choices explained, materialized view justified.</td></tr>
+          <tr><td>Reproducibility</td><td>10%</td><td>Numbered SQL files that rebuild the whole database from scratch in one command.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Testing on 20 hand-written rows. Plans and window functions both change
+          behaviour with volume — that is the entire point of step 8. Generate a realistic dataset on day one.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="data-engineer.html">
+        <span class="dir">Previous walkthrough</span>
+        ← Data Engineer Capstone
+      </a>
+      <a class="next" href="python-sql.html">
+        <span class="dir">Next walkthrough</span>
+        Python + SQL Capstone →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — SQL Capstone.</span>
+  <span>PostgreSQL 15+ · schema design · window functions · query plans</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSA Capstone 4 — Gridwatch: range queries walkthrough</title>
+<meta name="description" content="A data structures and algorithms capstone: prefix sums, a sparse table for range min, a Fenwick tree for point updates, and a segment tree with lazy propagation for range add and range max, verified by differential testing.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-page="dsa-ranges">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <a class="brand" href="index.html">
+    <span class="brand-mark" aria-hidden="true">C</span>
+    <span>Capstone Lab<small>Guided build projects</small></span>
+  </a>
+  <nav class="site-nav" aria-label="Projects">
+    <a href="computer-science.html">Computer Science</a>
+    <a href="data-engineer.html">Data Engineer</a>
+    <a href="sql.html">SQL</a>
+    <a href="python-sql.html">Python + SQL</a>
+    <a href="django.html">Django</a>
+    <a href="dsa.html">Data Structures</a>
+  </nav>
+  <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+</header>
+
+<div class="layout">
+  <aside class="toc" id="toc" aria-label="Steps in this walkthrough"></aside>
+
+  <main id="main">
+    <div class="crumbs">
+      <a href="index.html">Home</a><span>/</span><a href="dsa.html">Data Structures</a><span>/</span>Gridwatch
+    </div>
+
+    <nav class="series" aria-label="Data structures and algorithms series">
+      <span class="series-label">DSA series</span>
+      <a href="dsa.html">CampusNav · graphs</a>
+      <a href="dsa-cache.html">Cachewright · caches</a>
+      <a href="dsa-scheduling.html">Tempo · scheduling</a>
+      <a href="dsa-ranges.html" aria-current="page">Gridwatch · range queries</a>
+    </nav>
+
+    <p class="tag advanced">8 steps · Advanced</p>
+    <h1>Gridwatch: range queries at scale</h1>
+    <p class="lede">
+      A campus energy dashboard reads five-minute meter readings — 105,120 points a year — and needs three
+      different questions answered fast: total energy in a period, the worst peak in a period, and "what is the
+      maximum load right now" while maintenance windows add load to whole ranges. Each question needs a different
+      structure, and you will build all four: prefix sums, a sparse table, a Fenwick tree, and a segment tree with
+      lazy propagation.
+    </p>
+
+    <ul class="meta-grid">
+      <li><span class="label">Deliverable</span><span class="value">Range-query library + differential tests + benchmark</span></li>
+      <li><span class="label">Stack</span><span class="value">Python 3.11+ standard library only</span></li>
+      <li><span class="label">Time</span><span class="value">20–26 hours</span></li>
+      <li><span class="label">Prerequisites</span><span class="value">Arrays, binary representation, recursion, Big-O</span></li>
+    </ul>
+
+    <h2 style="font-size:20px;margin:0 0 8px;">One dataset, four structures</h2>
+    <div class="tree" aria-label="Structure selection">
+readings: 105,120 ints (one year, 5-minute intervals)
+
+Q1  sum over [lo, hi)          static data
+      prefix sums              build O(n),  query O(1),  update O(n)
+
+Q2  minimum over [lo, hi)      static data
+      sparse table             build O(n log n), query O(1), update O(n)
+
+Q3  sum over [lo, hi) + point updates
+      Fenwick tree (BIT)       build O(n),  query O(log n), update O(log n)
+
+Q4  max over [lo, hi) + range adds
+      segment tree + lazy      build O(n),  query O(log n), update O(log n)
+
+The exam question hiding in this table:
+  why can prefix sums answer Q1 and not Q2?
+  because subtraction inverts addition, and there is no inverse of min.
+    </div>
+
+    <!-- ================= STEP 1 ================= -->
+    <section class="step" id="step-1">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <h2>Step 1 — Define the queries, the bounds, and the budget</h2>
+      </div>
+
+      <p>
+        Every structure below is a different answer to "how much work is allowed per operation". Write the budget
+        down first, because it is what makes the design choice defensible rather than arbitrary.
+      </p>
+
+      <div class="note">
+        <p><strong>Budget.</strong> n = 105,120 readings. Range queries must return in under 1 ms. A maintenance
+          window can add load to a contiguous range of up to 10,000 points, at most 200 times a day, and each such
+          update must complete in under 5 ms. Building any structure may take up to two seconds at startup.
+          <strong>All ranges are half-open</strong> <code>[lo, hi)</code>: this convention is used everywhere in the
+          project so an off-by-one cannot hide.</p>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — data/make_readings.py</span>
+        <pre><code>"""Generate a year of five-minute load readings (kW) with a daily and weekly shape."""
+
+import csv
+import math
+import random
+from pathlib import Path
+
+OUT = Path("data/readings.csv")
+INTERVAL_MINUTES = 5
+DAYS = 365
+POINTS = DAYS * 24 * 60 // INTERVAL_MINUTES      # 105,120
+
+rng = random.Random(2026)
+
+with OUT.open("w", newline="", encoding="utf-8") as handle:
+    writer = csv.writer(handle)
+    writer.writerow(["idx", "day", "minute_of_day", "kw"])
+
+    for index in range(POINTS):
+        day = index // (24 * 60 // INTERVAL_MINUTES)
+        minute = (index * INTERVAL_MINUTES) % (24 * 60)
+
+        # Base load: higher on weekdays, afternoon peak, small nightly floor.
+        weekday = day % 7 &lt; 5
+        daily = 40 + 35 * math.sin((minute - 360) / 1440 * 2 * math.pi) ** 2
+        base = daily * (1.0 if weekday else 0.65)
+        noise = rng.gauss(0, 3.5)
+
+        # A maintenance spike on a handful of days.
+        spike = 45 if day in {40, 41, 180} and 540 &lt;= minute &lt; 780 else 0
+
+        writer.writerow([index, day, minute, round(max(0.0, base + noise + spike), 1)])
+
+print(f"wrote {POINTS:,} readings to {OUT}")</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The generator writes 105,121 lines including the header, the values range
+          roughly 0–140 kW, and days 40, 41 and 180 show a plateau between 09:00 and 13:00. You will use that
+          plateau as a known peak in the tests.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 2 ================= -->
+    <section class="step" id="step-2">
+      <div class="step-head">
+        <span class="step-num">02</span>
+        <h2>Step 2 — Prefix sums: O(1) queries, and the invariant that makes it work</h2>
+      </div>
+
+      <p>
+        A prefix array stores <code>S[i] = sum(values[0:i])</code>. Then the sum of <code>[lo, hi)</code> is
+        <code>S[hi] - S[lo]</code> — two lookups, regardless of range size. The whole trick is that addition has an
+        inverse: you can subtract back out the part you do not want.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/prefix.py</span>
+        <pre><code>"""Static range sums in O(1) per query after an O(n) build."""
+
+from collections.abc import Sequence
+
+
+class PrefixSums:
+    """Range sums over immutable data.
+
+    The array is length n+1: prefix[0] = 0, prefix[i] = sum(values[0:i]).
+    That extra leading zero is what makes the [lo, hi) formula work at lo == 0
+    without a special case.
+    """
+
+    def __init__(self, values: Sequence[float]) -&gt; None:
+        self.n = len(values)
+        self._prefix = [0.0] * (self.n + 1)
+        running = 0.0
+        for i, value in enumerate(values, start=1):
+            running += value
+            self._prefix[i] = running
+
+    def range_sum(self, lo: int, hi: int) -&gt; float:
+        """Sum of values[lo:hi]. O(1)."""
+        self._check(lo, hi)
+        return self._prefix[hi] - self._prefix[lo]
+
+    def total(self) -&gt; float:
+        return self._prefix[self.n]
+
+    def _check(self, lo: int, hi: int) -&gt; None:
+        if not 0 &lt;= lo &lt;= hi &lt;= self.n:
+            raise IndexError(f"bad range [{lo}, {hi}) for n={self.n}")
+
+
+def load_values(path: str) -&gt; list[float]:
+    """Read the `kw` column into a plain list of floats."""
+    import csv
+
+    with open(path, newline="", encoding="utf-8") as handle:
+        return [float(row["kw"]) for row in csv.DictReader(handle)]</code></pre>
+      </div>
+
+      <p>
+        Now the failure that motivates everything else. If a reading is corrected, every prefix entry after it is
+        wrong, so the update is O(n). At 200 corrections a day on 105,120 points that is 21 million additions —
+        survivable, but the pattern does not scale and it is why Fenwick trees exist.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_prefix.py</span>
+        <pre><code>import pytest
+
+from gridwatch.prefix import PrefixSums, load_values
+
+VALUES = [10.0, 20.0, 30.0, 40.0]
+
+
+def test_full_range_sum():
+    assert PrefixSums(VALUES).range_sum(0, 4) == 100.0
+
+
+def test_empty_range_is_zero():
+    assert PrefixSums(VALUES).range_sum(2, 2) == 0.0
+
+
+def test_single_element():
+    assert PrefixSums(VALUES).range_sum(1, 2) == 20.0
+
+
+def test_range_matches_naive_sum():
+    from gridwatch.naive import range_sum_naive
+
+    values = load_values("data/readings.csv")
+    table = PrefixSums(values)
+    for lo, hi in [(0, 10), (500, 512), (50_000, 60_000), (105_000, 105_120)]:
+        assert table.range_sum(lo, hi) == pytest.approx(range_sum_naive(values, lo, hi))
+
+
+def test_out_of_bounds_is_rejected():
+    with pytest.raises(IndexError):
+        PrefixSums(VALUES).range_sum(0, 5)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>PrefixSums(values).range_sum(50_000, 60_000)</code> equals the naive
+          sum for the same range, and returns in microseconds. Try <code>range_sum(0, 105_120)</code> and compare it
+          with <code>table.total()</code>.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 3 ================= -->
+    <section class="step" id="step-3">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <h2>Step 3 — Sparse table: O(1) range minimum from overlapping blocks</h2>
+      </div>
+
+      <p>
+        "Minimum load between 09:00 and 10:00" cannot use prefix sums, because there is no way to subtract a
+        minimum back out. Instead, precompute the minimum of every block of length 2<sup>j</sup>. Any range is
+        covered by two overlapping blocks of the largest power of two that fits, and because <code>min</code> is
+        idempotent — applying it twice to the same element changes nothing — overlap is harmless.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/sparse.py</span>
+        <pre><code>"""Sparse table: O(1) range minimum (or max) after an O(n log n) build."""
+
+from collections.abc import Sequence
+
+INF = float("inf")
+
+
+class SparseTable:
+    """Range min (or max) with O(1) queries.
+
+    table[j][i] is op(values[i : i + 2**j]). Querying [lo, hi) takes
+    j = floor(log2(hi - lo)) and compares two blocks of length 2**j that together
+    cover the range; they may overlap, which is fine for min or max but NOT for sum.
+
+    `op` must be associative and idempotent (op(x, x) == x). That is exactly the
+    property that makes overlapping blocks safe, and it is why this structure can
+    never answer range sums: addition is not idempotent.
+    """
+
+    def __init__(self, values: Sequence[float], op=min) -&gt; None:
+        if not values:
+            raise ValueError("sparse table needs at least one value")
+
+        self.n = len(values)
+        self.op = op
+        self.levels = self.n.bit_length()           # enough powers of two
+        self.table: list[list[float]] = [list(values)]
+
+        for j in range(1, self.levels):
+            span = 1 &lt;&lt; (j - 1)
+            previous = self.table[j - 1]
+            size = self.n - (1 &lt;&lt; j) + 1
+            if size &lt;= 0:
+                break
+            self.table.append([
+                op(previous[i], previous[i + span]) for i in range(size)
+            ])
+
+    def query(self, lo: int, hi: int) -&gt; float:
+        """op over values[lo:hi]. O(1)."""
+        if not 0 &lt;= lo &lt; hi &lt;= self.n:
+            raise IndexError(f"bad range [{lo}, {hi}) for n={self.n}")
+
+        length = hi - lo
+        j = length.bit_length() - 1
+        span = 1 &lt;&lt; j
+        left = self.table[j][lo]
+        right = self.table[j][hi - span]            # second block ends exactly at hi
+        return self.op(left, right)
+
+    def range_min(self, lo: int, hi: int) -&gt; float:
+        """Minimum of values[lo:hi]. Only valid when built with the default op."""
+        if self.op is not min:
+            raise ValueError("build the table with op=min to query minima")
+        return self.query(lo, hi)
+
+    def range_max(self, lo: int, hi: int) -&gt; float:
+        """Maximum of values[lo:hi]. Only valid when built with op=max."""
+        if self.op is not max:
+            raise ValueError("build the table with op=max to query maxima")
+        return self.query(lo, hi)</code></pre>
+      </div>
+
+      <p>
+        Two indices are easy to get wrong and both are testable: <code>j = length.bit_length() - 1</code> is
+        <code>floor(log2(length))</code>, and the second block starts at <code>hi - 2**j</code>, not at
+        <code>lo + 2**j</code>. The second form is <em>wrong</em> and yet produces plausible answers, which is why
+        the differential test in step 6 is not optional.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_sparse.py</span>
+        <pre><code>import pytest
+
+from gridwatch.naive import range_min_naive
+from gridwatch.prefix import load_values
+from gridwatch.sparse import SparseTable
+
+VALUES = [5.0, 3.0, 8.0, 1.0, 9.0, 2.0]
+
+
+def test_full_range_min():
+    assert SparseTable(VALUES).range_min(0, 6) == 1.0
+
+
+def test_single_element():
+    assert SparseTable(VALUES).range_min(2, 3) == 8.0
+
+
+def test_partial_range():
+    assert SparseTable(VALUES).range_min(3, 5) == 1.0
+
+
+def test_two_block_query():
+    # length 5 uses blocks of 4: [0,4) and [1,5)
+    assert SparseTable(VALUES).range_min(0, 5) == 1.0
+
+
+def test_every_range_matches_naive():
+    values = load_values("data/readings.csv")[:2_000]
+    table = SparseTable(values)
+    for lo in range(0, 200, 37):
+        for hi in range(lo + 1, min(lo + 300, 2_000), 41):
+            assert table.range_min(lo, hi) == pytest.approx(range_min_naive(values, lo, hi))
+
+
+def test_empty_range_is_rejected():
+    with pytest.raises(IndexError):
+        SparseTable(VALUES).range_min(3, 3)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> Every range in the sampled set matches the naive minimum, including
+          lengths that are not powers of two. The fixture's maintenance plateau on day 40 should show up as the
+          global maximum, not the minimum — check the corresponding skyscraper in your report's plot.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 4 ================= -->
+    <section class="step" id="step-4">
+      <div class="step-head">
+        <span class="step-num">04</span>
+        <h2>Step 4 — Fenwick tree: point updates and prefix sums in O(log n)</h2>
+      </div>
+
+      <p>
+        A Fenwick tree (binary indexed tree) stores partial sums in a clever pattern: index <code>i</code> holds the
+        sum of the block ending at <code>i</code> whose length is the lowest set bit of <code>i</code>. Adding a
+        delta walks upward by <code>i += i &amp; -i</code>; querying walks downward by
+        <code>i -= i &amp; -i</code>. Both touch at most log₂ n entries.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/fenwick.py</span>
+        <pre><code>"""Fenwick tree: O(log n) point updates and prefix sums, O(n) memory.
+
+The tree is 1-indexed internally (index 0 is unused) because the low-bit trick
+needs a positive index; the public API is 0-indexed and half-open, like everything
+else in this project.
+"""
+
+from collections.abc import Sequence
+
+
+class Fenwick:
+    def __init__(self, values: Sequence[float] | None = None, size: int = 0) -&gt; None:
+        if values is not None:
+            size = len(values)
+        if size &lt; 0:
+            raise ValueError("size cannot be negative")
+        self.n = size
+        self._tree = [0.0] * (size + 1)
+        self._values = [0.0] * size
+
+        if values is not None:
+            for i, value in enumerate(values):
+                self._values[i] = value
+                self._add_1based(i + 1, value)
+
+    def _add_1based(self, index: int, delta: float) -&gt; None:
+        while index &lt;= self.n:
+            self._tree[index] += delta
+            index += index &amp; -index          # jump to the next block that covers this one
+
+    def add(self, index: int, delta: float) -&gt; None:
+        """Add `delta` to a single point. O(log n)."""
+        if not 0 &lt;= index &lt; self.n:
+            raise IndexError(f"index {index} out of range for n={self.n}")
+        self._values[index] += delta
+        self._add_1based(index + 1, delta)
+
+    def prefix_sum(self, end: int) -&gt; float:
+        """Sum of values[0:end]. O(log n)."""
+        if not 0 &lt;= end &lt;= self.n:
+            raise IndexError(f"end {end} out of range for n={self.n}")
+        total = 0.0
+        index = end
+        while index &gt; 0:
+            total += self._tree[index]
+            index -= index &amp; -index
+        return total
+
+    def range_sum(self, lo: int, hi: int) -&gt; float:
+        """Sum of values[lo:hi]. O(log n)."""
+        if not 0 &lt;= lo &lt;= hi &lt;= self.n:
+            raise IndexError(f"bad range [{lo}, {hi}) for n={self.n}")
+        return self.prefix_sum(hi) - self.prefix_sum(lo)
+
+    def find_first_prefix_at_least(self, target: float) -&gt; int:
+        """Index of the first element where the running total reaches `target`.
+
+        Returns n when the total never reaches it. Note the convention: this is an
+        ELEMENT index (0-based), not an `end` for prefix_sum — for target 9 on the
+        values below it returns 3, because the prefix through index 3 is 8 + 1 = 9.
+
+        Binary lifting over the tree: O(log n) instead of O(log^2 n) for a
+        binary search that calls prefix_sum each time. Values must be non-negative.
+        """
+        index = 0
+        running = 0.0
+        step = 1 &lt;&lt; (self.n.bit_length() - 1)
+
+        while step:
+            candidate = index + step
+            if candidate &lt;= self.n and running + self._tree[candidate] &lt; target:
+                index = candidate
+                running += self._tree[candidate]
+            step &gt;&gt;= 1
+
+        return index                     # first position where the prefix reaches target</code></pre>
+      </div>
+
+      <div class="note">
+        <p><strong>The low-bit idea, in one line.</strong> <code>i &amp; -i</code> isolates the lowest set bit — the
+          size of the block that <code>i</code> is responsible for. Adding it moves to the next block that contains
+          <code>i</code>; subtracting it moves to the previous block boundary. Once you can say that sentence, the
+          Fenwick tree stops being a magic trick.</p>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_fenwick.py</span>
+        <pre><code>import random
+
+import pytest
+
+from gridwatch.fenwick import Fenwick
+
+VALUES = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]
+
+
+def test_prefix_sums_match_naive():
+    tree = Fenwick(VALUES)
+    running = 0.0
+    for end in range(len(VALUES) + 1):
+        assert tree.prefix_sum(end) == pytest.approx(running)
+        if end &lt; len(VALUES):
+            running += VALUES[end]
+
+
+def test_range_sum():
+    assert Fenwick(VALUES).range_sum(2, 5) == pytest.approx(10.0)
+
+
+def test_point_update_then_query():
+    tree = Fenwick(VALUES)
+    tree.add(2, 6.0)                     # 4.0 -&gt; 10.0
+    assert tree.range_sum(2, 3) == pytest.approx(10.0)
+    assert tree.range_sum(0, 8) == pytest.approx(31.0)
+
+
+def test_find_first_prefix_at_least():
+    tree = Fenwick(VALUES)
+    # running totals after each element: 3, 4, 8, 9, 14, 23, 25, 31
+    assert tree.find_first_prefix_at_least(9) == 3      # index 3 (value 1.0) takes it to 9
+    assert tree.find_first_prefix_at_least(1) == 0      # already reached at the first element
+    assert tree.find_first_prefix_at_least(32) == 8     # beyond the total: return n
+
+
+def test_random_operations_match_a_plain_list():
+    rng = random.Random(3)
+    values = [0.0] * 500
+    tree = Fenwick(values)
+
+    for _ in range(2_000):
+        index = rng.randrange(500)
+        delta = rng.uniform(-20, 30)
+        values[index] += delta
+        tree.add(index, delta)
+
+        lo = rng.randrange(500)
+        hi = rng.randrange(lo, 501)
+        assert tree.range_sum(lo, hi) == pytest.approx(sum(values[lo:hi]))</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All Fenwick tests pass, including the 2,000-operation differential test.
+          <code>find_first_prefix_at_least(9)</code> returns 3 — an <em>element</em> index, not a prefix
+          <code>end</code>. Pick one convention, write it in the docstring and the README, and test it: the bug this
+          prevents is an off-by-one that only shows up at exact thresholds.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 5 ================= -->
+    <section class="step" id="step-5">
+      <div class="step-head">
+        <span class="step-num">05</span>
+        <h2>Step 5 — Segment tree with lazy propagation: range add, range max</h2>
+      </div>
+
+      <p>
+        Maintenance windows add load to a whole range, and the dashboard needs the maximum at any moment. A Fenwick
+        tree cannot do this: max has no inverse, so a range add does not decompose into prefix operations. The
+        segment tree can, because it stores the max per node and <strong>defers</strong> range updates to children
+        until they are needed — that deferral is lazy propagation.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/segment_tree.py</span>
+        <pre><code>
+"""Segment tree with lazy propagation: range add and range max, both O(log n).
+
+Nodes are 1-indexed in an array of size 2 * size, where `size` is the next power of
+two. Leaves at positions [size, size + n) hold the values; padding leaves hold -inf
+so they never win a max.
+"""
+
+from collections.abc import Sequence
+
+NEG_INF = float("-inf")
+
+
+class RangeAddMax:
+    def __init__(self, values: Sequence[float]) -&gt; None:
+        if not values:
+            raise ValueError("needs at least one value")
+
+        n = len(values)
+        size = 1
+        while size &lt; n:
+            size *= 2
+
+        self.n = n
+        self.size = size
+        self.tree = [NEG_INF] * (2 * size)
+        self.lazy = [0.0] * (2 * size)
+
+        for i, value in enumerate(values):
+            self.tree[size + i] = float(value)
+        for node in range(size - 1, 0, -1):
+            self.tree[node] = max(self.tree[2 * node], self.tree[2 * node + 1])
+
+    # -------------------------------------------------------------- internals
+
+    def _apply(self, node: int, delta: float) -&gt; None:
+        """Record a pending addition at this node: no need to touch the children yet."""
+        self.tree[node] += delta
+        self.lazy[node] += delta
+
+    def _push(self, node: int) -&gt; None:
+        """Send a pending addition down one level, then clear it.
+
+        Doing this before every descent is what keeps the invariant that a node's
+        stored max already includes every update applied above it.
+        """
+        pending = self.lazy[node]
+        if pending:
+            self._apply(2 * node, pending)
+            self._apply(2 * node + 1, pending)
+            self.lazy[node] = 0.0
+
+    def _add(self, node: int, node_lo: int, node_hi: int,
+             lo: int, hi: int, delta: float) -&gt; None:
+        if hi &lt;= node_lo or node_hi &lt;= lo:       # no overlap
+            return
+        if lo &lt;= node_lo and node_hi &lt;= hi:       # full cover: defer
+            self._apply(node, delta)
+            return
+
+        self._push(node)
+        mid = (node_lo + node_hi) // 2
+        self._add(2 * node, node_lo, mid, lo, hi, delta)
+        self._add(2 * node + 1, mid, node_hi, lo, hi, delta)
+        self.tree[node] = max(self.tree[2 * node], self.tree[2 * node + 1])
+
+    def _max(self, node: int, node_lo: int, node_hi: int, lo: int, hi: int) -&gt; float:
+        if hi &lt;= node_lo or node_hi &lt;= lo:
+            return NEG_INF
+        if lo &lt;= node_lo and node_hi &lt;= hi:
+            return self.tree[node]
+
+        self._push(node)
+        mid = (node_lo + node_hi) // 2
+        return max(
+            self._max(2 * node, node_lo, mid, lo, hi),
+            self._max(2 * node + 1, mid, node_hi, lo, hi),
+        )
+
+    # -------------------------------------------------------------- public API
+
+    def range_add(self, lo: int, hi: int, delta: float) -&gt; None:
+        """Add `delta` to values[lo:hi]. O(log n)."""
+        if not 0 &lt;= lo &lt; hi &lt;= self.n:
+            raise IndexError(f"bad range [{lo}, {hi}) for n={self.n}")
+        self._add(1, 0, self.size, lo, hi, delta)
+
+    def range_max(self, lo: int, hi: int) -&gt; float:
+        """Maximum of values[lo:hi]. O(log n)."""
+        if not 0 &lt;= lo &lt; hi &lt;= self.n:
+            raise IndexError(f"bad range [{lo}, {hi}) for n={self.n}")
+        return self._max(1, 0, self.size, lo, hi)
+
+    def point(self, index: int) -&gt; float:
+        """Read one value by descending and accumulating lazy deltas. O(log n)."""
+        if not 0 &lt;= index &lt; self.n:
+            raise IndexError(f"index {index} out of range")
+        node, node_lo, node_hi = 1, 0, self.size
+        total = 0.0
+        while True:
+            total += self.lazy[node]
+            if node_hi - node_lo == 1:
+                return total + self.tree[node] - self.lazy[node]
+            mid = (node_lo + node_hi) // 2
+            if index &lt; mid:
+                node, node_hi = 2 * node, mid
+            else:
+                node, node_lo = 2 * node + 1, mid</code></pre>
+      </div>
+
+      <p>
+        The invariant to write in your report: <em>for every node, <code>tree[node]</code> already includes every
+        update applied to that node or any ancestor, and <code>lazy[node]</code> is the part not yet propagated to
+        its children</em>. Every method either restores that invariant or relies on it. Without it, lazy propagation
+        is just guesswork.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_segment_tree.py</span>
+        <pre><code>import pytest
+
+from gridwatch.segment_tree import RangeAddMax
+
+VALUES = [4.0, 1.0, 7.0, 3.0, 9.0, 2.0, 8.0, 5.0]
+
+
+def test_build_and_query():
+    tree = RangeAddMax(VALUES)
+    assert tree.range_max(0, 8) == 9.0
+    assert tree.range_max(0, 3) == 7.0
+    assert tree.range_max(4, 6) == 9.0
+
+
+def test_range_add_updates_max():
+    tree = RangeAddMax(VALUES)
+    tree.range_add(0, 3, 10.0)          # 14, 11, 17, 3, 9, ...
+    assert tree.range_max(0, 3) == 17.0
+    assert tree.range_max(0, 4) == 17.0
+    assert tree.range_max(3, 8) == 9.0
+
+
+def test_partial_overlap_add():
+    tree = RangeAddMax(VALUES)
+    tree.range_add(2, 6, 100.0)
+    assert tree.range_max(1, 2) == 1.0        # untouched
+    assert tree.range_max(2, 3) == 107.0      # touched
+    assert tree.range_max(0, 8) == 109.0      # 9.0 + 100.0
+
+
+def test_point_reads_include_lazy_deltas():
+    tree = RangeAddMax(VALUES)
+    tree.range_add(0, 8, 5.0)
+    tree.range_add(4, 8, 2.5)
+    assert tree.point(0) == 9.0
+    assert tree.point(5) == 9.5
+
+
+def test_repeated_adds_accumulate():
+    tree = RangeAddMax(VALUES)
+    for _ in range(10):
+        tree.range_add(1, 7, 1.0)
+    assert tree.range_max(1, 7) == 16.0       # 9.0 + 10
+
+
+def test_bad_range_is_rejected():
+    with pytest.raises(IndexError):
+        RangeAddMax(VALUES).range_max(2, 2)</code></pre>
+      </div>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All segment tree tests pass. Then delete the <code>self._push(node)</code>
+          call inside <code>_max</code> and rerun: <code>test_partial_overlap_add</code> or
+          <code>test_point_reads_include_lazy_deltas</code> should fail. That is the invariant asserting itself.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 6 ================= -->
+    <section class="step" id="step-6">
+      <div class="step-head">
+        <span class="step-num">06</span>
+        <h2>Step 6 — Differential testing against the naive implementation</h2>
+      </div>
+
+      <p>
+        None of the four structures should be trusted on hand-written cases. The technique that finds real bugs is
+        differential testing: run random operations against both the fast structure and a list you can inspect, and
+        compare after every operation. This is where the sparse table's "second block starts at
+        <code>hi - 2**j</code>" bug gets caught.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/naive.py</span>
+        <pre><code>"""Deliberately simple reference implementations. Slow, obviously correct."""
+
+from collections.abc import Sequence
+
+
+def range_sum_naive(values: Sequence[float], lo: int, hi: int) -&gt; float:
+    return sum(values[lo:hi])
+
+
+def range_min_naive(values: Sequence[float], lo: int, hi: int) -&gt; float:
+    return min(values[lo:hi])
+
+
+def range_max_naive(values: Sequence[float], lo: int, hi: int) -&gt; float:
+    return max(values[lo:hi])
+
+
+def range_add_naive(values: list[float], lo: int, hi: int, delta: float) -&gt; None:
+    for i in range(lo, hi):
+        values[i] += delta</code></pre>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — tests/test_differential.py</span>
+        <pre><code>import random
+
+import pytest
+
+from gridwatch.fenwick import Fenwick
+from gridwatch.naive import (
+    range_add_naive, range_max_naive, range_min_naive, range_sum_naive,
+)
+from gridwatch.prefix import PrefixSums
+from gridwatch.segment_tree import RangeAddMax
+from gridwatch.sparse import SparseTable
+
+
+def random_ranges(n: int, count: int, rng: random.Random) -&gt; list[tuple[int, int]]:
+    ranges = []
+    for _ in range(count):
+        lo = rng.randrange(n)
+        hi = rng.randrange(lo + 1, n + 1)
+        ranges.append((lo, hi))
+    return ranges
+
+
+def test_sparse_table_matches_naive_on_random_ranges():
+    rng = random.Random(1)
+    values = [rng.uniform(-50, 150) for _ in range(500)]
+    table = SparseTable(values)
+    for lo, hi in random_ranges(500, 2_000, rng):
+        assert table.range_min(lo, hi) == pytest.approx(range_min_naive(values, lo, hi))
+
+
+def test_prefix_sums_match_naive_on_random_ranges():
+    rng = random.Random(2)
+    values = [rng.uniform(-50, 150) for _ in range(500)]
+    table = PrefixSums(values)
+    for lo, hi in random_ranges(500, 2_000, rng):
+        assert table.range_sum(lo, hi) == pytest.approx(range_sum_naive(values, lo, hi))
+
+
+def test_fenwick_matches_naive_under_mixed_operations():
+    rng = random.Random(3)
+    n = 300
+    values = [rng.uniform(0, 100) for _ in range(n)]
+    tree = Fenwick(values)
+
+    for step in range(3_000):
+        if step % 3 == 0:
+            index = rng.randrange(n)
+            delta = rng.uniform(-30, 30)
+            values[index] += delta
+            tree.add(index, delta)
+        else:
+            lo, hi = random_ranges(n, 1, rng)[0]
+            assert tree.range_sum(lo, hi) == pytest.approx(range_sum_naive(values, lo, hi))
+
+
+def test_segment_tree_matches_naive_under_range_updates():
+    rng = random.Random(4)
+    n = 200
+    values = [rng.uniform(0, 100) for _ in range(n)]
+    tree = RangeAddMax(values)
+
+    for _ in range(1_500):
+        if rng.random() &lt; 0.5:
+            lo, hi = random_ranges(n, 1, rng)[0]
+            delta = rng.uniform(-20, 20)
+            range_add_naive(values, lo, hi, delta)
+            tree.range_add(lo, hi, delta)
+        else:
+            lo, hi = random_ranges(n, 1, rng)[0]
+            assert tree.range_max(lo, hi) == pytest.approx(range_max_naive(values, lo, hi))
+
+
+def test_segment_tree_point_matches_naive():
+    rng = random.Random(5)
+    n = 64
+    values = [rng.uniform(0, 10) for _ in range(n)]
+    tree = RangeAddMax(values)
+    for _ in range(200):
+        lo, hi = random_ranges(n, 1, rng)[0]
+        delta = rng.uniform(-5, 5)
+        range_add_naive(values, lo, hi, delta)
+        tree.range_add(lo, hi, delta)
+    for i in range(n):
+        assert tree.point(i) == pytest.approx(values[i])</code></pre>
+      </div>
+
+      <p>
+        Fifteen hundred mixed operations on a 200-element array is a few milliseconds of test time and it covers
+        overlapping adds, single-element ranges and full-range updates — the exact combination that breaks lazy
+        propagation in hand-written code.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> All four differential tests pass. Then introduce the sparse table bug on
+          purpose — replace <code>hi - span</code> with <code>lo + span</code> — and confirm the random-range test
+          fails. Fix it back.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 7 ================= -->
+    <section class="step" id="step-7">
+      <div class="step-head">
+        <span class="step-num">07</span>
+        <h2>Step 7 — Benchmark all four, including build cost and memory</h2>
+      </div>
+
+      <p>
+        The four structures have different cost profiles, and the report needs numbers for all three phases: build,
+        query, update. Means alone are misleading at microsecond scales, so time batches of operation and divide.
+      </p>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/bench.py</span>
+        <pre><code>"""Build / query / update timings for all four structures."""
+
+import random
+import time
+
+from gridwatch.fenwick import Fenwick
+from gridwatch.naive import range_max_naive, range_sum_naive
+from gridwatch.prefix import PrefixSums
+from gridwatch.segment_tree import RangeAddMax
+from gridwatch.sparse import SparseTable
+
+QUERIES = 20_000
+
+
+def make_values(n: int, seed: int = 0) -&gt; list[float]:
+    rng = random.Random(seed)
+    return [rng.uniform(0, 150) for _ in range(n)]
+
+
+def time_us(func) -&gt; float:
+    started = time.perf_counter()
+    func()
+    return (time.perf_counter() - started) * 1e6
+
+
+def bench(n: int) -&gt; None:
+    values = make_values(n)
+    rng = random.Random(1)
+    ranges = [(rng.randrange(n), 0) for _ in range(QUERIES)]
+    ranges = [(lo, rng.randrange(lo + 1, n + 1)) for lo, _ in ranges]
+
+    print(f"\nn = {n:,}")
+    print(f"  {'structure':&lt;16} {'build ms':&gt;9} {'query us':&gt;10} {'update us':&gt;11}")
+
+    # Naive baseline
+    build = time_us(lambda: None)
+    query = time_us(lambda: [range_sum_naive(values, lo, hi) for lo, hi in ranges])
+    print(f"  {'naive list':&lt;16} {build / 1000:&gt;9.2f} {query / QUERIES:&gt;10.3f} {'O(n)':&gt;11}")
+
+    # Prefix sums
+    started = time.perf_counter()
+    prefix = PrefixSums(values)
+    build = (time.perf_counter() - started) * 1e6
+    query = time_us(lambda: [prefix.range_sum(lo, hi) for lo, hi in ranges])
+    print(f"  {'prefix sums':&lt;16} {build / 1000:&gt;9.2f} {query / QUERIES:&gt;10.3f} {'O(n)':&gt;11}")
+
+    # Sparse table
+    started = time.perf_counter()
+    sparse = SparseTable(values)
+    build = (time.perf_counter() - started) * 1e6
+    query = time_us(lambda: [sparse.range_min(lo, hi) for lo, hi in ranges])
+    print(f"  {'sparse table':&lt;16} {build / 1000:&gt;9.2f} {query / QUERIES:&gt;10.3f} {'O(n)':&gt;11}")
+
+    # Fenwick
+    started = time.perf_counter()
+    fenwick = Fenwick(values)
+    build = (time.perf_counter() - started) * 1e6
+    query = time_us(lambda: [fenwick.range_sum(lo, hi) for lo, hi in ranges])
+    update = time_us(lambda: [fenwick.add(lo, 0.5) for lo, _ in ranges[:2_000]]) / 2_000
+    print(f"  {'fenwick':&lt;16} {build / 1000:&gt;9.2f} {query / QUERIES:&gt;10.3f} {update:&gt;11.3f}")
+
+    # Segment tree
+    started = time.perf_counter()
+    tree = RangeAddMax(values)
+    build = (time.perf_counter() - started) * 1e6
+    query = time_us(lambda: [tree.range_max(lo, hi) for lo, hi in ranges])
+    update = time_us(lambda: [tree.range_add(lo, hi, 0.5) for lo, hi in ranges[:2_000]]) / 2_000
+    print(f"  {'segment tree':&lt;16} {build / 1000:&gt;9.2f} {query / QUERIES:&gt;10.3f} {update:&gt;11.3f}")
+
+    # Cross-check against the naive implementation on a fresh tree: the one above
+    # has already had updates applied, so comparing it with untouched data would
+    # be a false failure waiting to happen.
+    fresh = RangeAddMax(values)
+    assert range_max_naive(values, 0, min(10, n)) == fresh.range_max(0, min(10, n))
+    print(f"  memory: prefix {len(prefix._prefix):,} floats, sparse "
+          f"{sum(len(level) for level in sparse.table):,} floats, "
+          f"tree {len(tree.tree):,} floats")
+
+
+if __name__ == "__main__":
+    for size in (1_000, 10_000, 105_120):
+        bench(size)</code></pre>
+      </div>
+
+      <table>
+        <thead><tr><th>Structure</th><th>Build</th><th>Query</th><th>Update</th><th>Memory</th></tr></thead>
+        <tbody>
+          <tr><td>Naive list</td><td>O(1)</td><td>O(n)</td><td>O(1)</td><td>n</td></tr>
+          <tr><td>Prefix sums</td><td>O(n)</td><td>O(1)</td><td>O(n)</td><td>n + 1</td></tr>
+          <tr><td>Sparse table</td><td>O(n log n)</td><td>O(1)</td><td>O(n)</td><td>n log n</td></tr>
+          <tr><td>Fenwick</td><td>O(n log n)</td><td>O(log n)</td><td>O(log n)</td><td>n + 1</td></tr>
+          <tr><td>Segment tree</td><td>O(n)</td><td>O(log n)</td><td>O(log n)</td><td>~2 × 2<sup>ceil(log n)</sup></td></tr>
+        </tbody>
+      </table>
+
+      <p>
+        Expect the sparse table to be the slowest to build and the fastest to query, and expect the naive list to
+        look competitive at n = 1,000 — a 1,000-element <code>sum()</code> in C is quick. Report that honestly: the
+        structure pays for itself somewhere between 10³ and 10⁵ points, and finding that crossover is the result.
+      </p>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> The benchmark prints three tables and the memory line. For n = 105,120 the
+          sparse table should use roughly 1.7 million floats — about 14 MB as Python floats, which is a concrete
+          argument for the Fenwick tree when memory matters.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEP 8 ================= -->
+    <section class="step" id="step-8">
+      <div class="step-head">
+        <span class="step-num">08</span>
+        <h2>Step 8 — CLI, the selection table, and the viva questions</h2>
+      </div>
+
+      <div class="code">
+        <span class="code-lang">python — gridwatch/cli.py</span>
+        <pre><code>"""python -m gridwatch.cli peak --day 40 --start 09:00 --end 13:00"""
+
+import argparse
+import re
+
+from gridwatch.prefix import PrefixSums, load_values
+from gridwatch.segment_tree import RangeAddMax
+from gridwatch.sparse import SparseTable
+
+POINTS_PER_DAY = 288            # 24h at 5-minute resolution
+
+
+def parse_clock(text: str) -&gt; int:
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if not match:
+        raise argparse.ArgumentTypeError("expected HH:MM")
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    return hours * 60 + minutes
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(prog="gridwatch")
+    parser.add_argument("--csv", default="data/readings.csv")
+    parser.add_argument("--day", type=int, required=True, help="day number, 0-based")
+    parser.add_argument("--start", type=parse_clock, default=parse_clock("00:00"))
+    parser.add_argument("--end", type=parse_clock, default=parse_clock("23:59"))
+    parser.add_argument("--add", type=float, default=0.0,
+                        help="kW to add across the whole range (maintenance window)")
+    args = parser.parse_args(argv)
+
+    values = load_values(args.csv)
+    lo = args.day * POINTS_PER_DAY + args.start // 5
+    hi = min(len(values), args.day * POINTS_PER_DAY + args.end // 5)
+
+    print(f"day {args.day}, {args.start // 60:02d}:{args.start % 60:02d}"
+          f"-{args.end // 60:02d}:{args.end % 60:02d}  points [{lo}, {hi})")
+
+    sums = PrefixSums(values)
+    table = SparseTable(values)
+    print(f"  total energy      {sums.range_sum(lo, hi):,.1f} kW-intervals")
+    print(f"  trough            {table.range_min(lo, hi):.1f} kW")
+
+    peaks = SparseTable(values, max)          # same structure, different operator
+    if args.add:
+        tree = RangeAddMax(values)
+        tree.range_add(lo, hi, args.add)
+        print(f"  peak (after +{args.add:g})  {tree.range_max(lo, hi):.1f} kW")
+    else:
+        print(f"  peak              {peaks.range_max(lo, hi):.1f} kW")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())</code></pre>
+      </div>
+
+      <p>
+        The peak comes from a second sparse table built with <code>op=max</code>. That is the payoff of taking an
+        operator parameter in step 3 instead of hard-coding <code>min</code>: one class answers both questions, and
+        the idempotence requirement is documented once. It costs memory — build it only if the dashboard needs
+        peaks, which this one does.
+      </p>
+
+      <h3>Choosing a structure</h3>
+      <table>
+        <thead><tr><th>If your query is…</th><th>And updates are…</th><th>Use</th></tr></thead>
+        <tbody>
+          <tr><td>Range sum</td><td>None (immutable)</td><td>Prefix sums</td></tr>
+          <tr><td>Range min/max</td><td>None</td><td>Sparse table</td></tr>
+          <tr><td>Range sum</td><td>Point updates</td><td>Fenwick tree</td></tr>
+          <tr><td>Range sum</td><td>Range updates</td><td>Segment tree with lazy add + sum</td></tr>
+          <tr><td>Range min/max</td><td>Point updates</td><td>Segment tree (no lazy needed)</td></tr>
+          <tr><td>Range min/max</td><td>Range add</td><td>Segment tree with lazy propagation — this project</td></tr>
+        </tbody>
+      </table>
+
+      <h3>The questions you will be asked</h3>
+      <ul>
+        <li><strong>Why can prefix sums do sum but not min?</strong> Subtraction inverts addition; there is no
+          inverse operation for min. Say it exactly like that.</li>
+        <li><strong>Why does the sparse table need an idempotent operator?</strong> Its two blocks overlap, which is
+          harmless for min (or gcd, or max) and wrong for sum — the overlap would be counted twice.</li>
+        <li><strong>What does <code>i &amp; -i</code> mean?</strong> The lowest set bit: the size of the block the
+          Fenwick index is responsible for.</li>
+        <li><strong>Why is lazy propagation correct?</strong> State the invariant from step 5 and show that each
+          method restores it. "It's an optimisation" is not an answer.</li>
+        <li><strong>Which would you ship for this dashboard?</strong> Fenwick for totals plus a lazy segment tree for
+          peaks, and say what the memory cost is at 105,120 points.</li>
+        <li><strong>What if the readings arrive out of order or with gaps?</strong> Then the array index is no longer
+          the time coordinate; you need a real time index and the structures become offline. Good answer, no code.</li>
+      </ul>
+
+      <div class="checkpoint">
+        <p><strong>Checkpoint.</strong> <code>python -m gridwatch.cli --day 40 --start 09:00 --end 13:00</code>
+          prints a total, a trough and a peak; <code>--add 20</code> raises the peak by exactly 20; the full test
+          suite is green and the dead-code branch is gone.</p>
+      </div>
+    </section>
+
+    <section id="stretch" data-toc-extra="Stretch goals and rubric">
+      <h2 style="margin-bottom:14px;">Stretch goals and what earns marks</h2>
+
+      <ul>
+        <li><strong>2D structures.</strong> Meters × days as a 2D grid, with a 2D Fenwick tree for block sums.
+          Measure the memory growth and find the size where 1D per-row trees win.</li>
+        <li><strong>Merge sort tree.</strong> Answer "how many readings exceeded X in this range?" in O(log² n) and
+          compare query time with a wavelet tree if you are feeling ambitious.</li>
+        <li><strong>Wavelet tree or persistent segment tree.</strong> Range k-th smallest on the readings. Pick one,
+          implement it, and explain why the simpler structures cannot do it.</li>
+        <li><strong>Benchmark in another language.</strong> Port the sparse table or segment tree to a compiled
+          language (or use <code>array</code>/<code>numpy</code>) and report the constant-factor difference. Python
+          object overhead is the dominant cost at these sizes — prove it.</li>
+        <li><strong>Streaming mode.</strong> Support a sliding one-hour window with a monotonic deque, and compare
+          its memory footprint with the sparse table's.</li>
+      </ul>
+
+      <table>
+        <thead>
+          <tr><th>Criterion</th><th>Weight</th><th>What full marks looks like</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Correctness</td><td>25%</td><td>All four structures pass randomised differential tests, including mixed updates and point reads.</td></tr>
+          <tr><td>Invariants</td><td>25%</td><td>Low-bit rule, sparse table's two-block coverage, and the lazy invariant are stated and defended — not just implemented.</td></tr>
+          <tr><td>Complexity</td><td>20%</td><td>Build/query/update costs derived; the sparse table's O(n log n) memory explained as a real trade-off.</td></tr>
+          <tr><td>Evidence</td><td>20%</td><td>Tables at three sizes, including the crossover where naive beats a fancy structure, plus memory numbers.</td></tr>
+          <tr><td>Engineering</td><td>10%</td><td>Half-open ranges everywhere, validation on every public method, CLI that demonstrates each structure.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note warn">
+        <p><strong>Common failure.</strong> Getting a segment tree "working" on the examples and never testing
+          overlapping range updates. Lazy propagation fails exactly there: two overlapping adds, then a query that
+          spans both. The differential test in step 6 exists because that bug survives every crafted example.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Walkthrough navigation">
+      <a href="dsa-scheduling.html">
+        <span class="dir">Previous in series</span>
+        ← Tempo · scheduling
+      </a>
+      <a class="next" href="dsa.html">
+        <span class="dir">Series start</span>
+        CampusNav · graphs →
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>Capstone Lab — Gridwatch, DSA Capstone 4.</span>
+  <span>Prefix sums · sparse table · Fenwick tree · lazy segment tree</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
